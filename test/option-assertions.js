@@ -1,6 +1,23 @@
 import assert from 'assert'
 
 export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, strongJa, mdRendererInlineText }) => {
+  // Lock the host contracts used by this plugin. markdown-it 15 reference
+  // metadata, when present, must survive late inline-token transforms.
+  {
+    const md = mdit().use(mdRendererInlineText, { figureReferenceAuto: true })
+    assert.strictEqual(typeof md.utils.escapeHtml, 'function')
+    assert.ok(Array.isArray(md.core.ruler.__rules__))
+    for (const method of ['push', 'after', 'before', 'at']) {
+      assert.strictEqual(typeof md.core.ruler[method], 'function')
+    }
+
+    const tokens = md.parse('[reference][X] （図1）\n\n[X]: /figure', {})
+    const inline = tokens.find((token) => token.type === 'inline')
+    const linkOpen = inline.children.find((token) => token.type === 'link_open')
+    if (linkOpen.meta) assert.strictEqual(linkOpen.meta.label, 'X')
+    assert.ok(inline.children.some((token) => token.type === 'figure_reference_open'))
+  }
+
   // Rules installed before markdown-it's escape rule must preserve hardbreak semantics.
   {
     const src = 'A\\  \nB'
@@ -55,6 +72,16 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
       ['(Fig.A.1)', '(<span class="f-ref">Fig.A.1</span>)'],
       ['(Fig. 1)', '(<span class="f-ref">Fig. 1</span>)'],
       ['（Fig.　Ａ-１）', '（<span class="f-ref">Fig.　Ａ-１</span>）'],
+      ['（図3、4）', '（<span class="f-ref">図3、4</span>）'],
+      ['（図3、図4）', '（<span class="f-ref">図3、図4</span>）'],
+      ['（図A-1、B-1、図C.1）', '（<span class="f-ref">図A-1、B-1、図C.1</span>）'],
+      ['(Figure 3, Figure 4)', '(<span class="f-ref">Figure 3, Figure 4</span>)'],
+      ['(Figure 3, Figure 4, and Figure 5)', '(<span class="f-ref">Figure 3, Figure 4, and Figure 5</span>)'],
+      ['(Fig. 3 and Fig. 4)', '(<span class="f-ref">Fig. 3 and Fig. 4</span>)'],
+      ['(Figures 3 and 4)', '(<span class="f-ref">Figures 3 and 4</span>)'],
+      ['(Figures 3, 4, and 5)', '(<span class="f-ref">Figures 3, 4, and 5</span>)'],
+      ['(Figs. A-1 and B.2)', '(<span class="f-ref">Figs. A-1 and B.2</span>)'],
+      ['(Figs. 3, 4 and 5)', '(<span class="f-ref">Figs. 3, 4 and 5</span>)'],
     ]
     for (const html of [false, true]) {
       const md = mdit({ html }).use(mdRendererInlineText, { figureReference: true })
@@ -119,9 +146,23 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
         + ' <a href="#fig-1"><span class="f-ref">Fig. 1</span></a>',
     )
     assert.strictEqual(
+      md.renderInline('**図3、4** *Figure 3, Figure 4* **Figures 5 and 6** *Figs. A-1, B-1, and C-1*'),
+      '<span class="f-ref">図3、4</span> <span class="f-ref">Figure 3, Figure 4</span>'
+        + ' <span class="f-ref">Figures 5 and 6</span> <span class="f-ref">Figs. A-1, B-1, and C-1</span>',
+    )
+    assert.strictEqual(
       md.renderInline('**図a** ** 図1 ** ***図1*** _図1_ `**図1**`'),
       '<strong>図a</strong> ** 図1 ** <em><strong>図1</strong></em>'
         + ' <em>図1</em> <code>**図1**</code>',
+    )
+    assert.strictEqual(
+      md.renderInline(
+        '**Figure 3, 4** *Figures 3* **Figure 3, Fig. 4** *図3、、4*'
+          + ' **Figure 3, and Figure 4** *Figures 3, and 4*',
+      ),
+      '<strong>Figure 3, 4</strong> <em>Figures 3</em>'
+        + ' <strong>Figure 3, Fig. 4</strong> <em>図3、、4</em>'
+        + ' <strong>Figure 3, and Figure 4</strong> <em>Figures 3, and 4</em>',
     )
     const children = md.parseInline('**図1** *Figure A*', {})[0].children
     assert.deepStrictEqual(
@@ -215,13 +256,13 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
 
   // Caption detection owns plain caption labels before manual reference retagging runs.
   {
-    const source = '図1　A caption. **図2**\n\n![cat](figure.jpg)\n\n本文で **図1** を参照。'
+    const source = '図1　A caption. **図2**\n\n![cat](figure.jpg)\n\n本文で **図1、図2** を参照。'
     const expected = '<figure class="f-img">\n'
       + '<figcaption><span class="f-img-label">図1<span class="f-img-label-joint">　</span></span>'
       + 'A caption. <span class="f-ref">図2</span></figcaption>\n'
       + '<img src="figure.jpg" alt="cat">\n'
       + '</figure>\n'
-      + '<p>本文で <span class="f-ref">図1</span> を参照。</p>\n'
+      + '<p>本文で <span class="f-ref">図1、図2</span> を参照。</p>\n'
     const option = { figureReferenceAuto: true, figureReferenceManual: true }
     const inlineFirst = mdit().use(mdRendererInlineText, option).use(figureWithPCaption)
     const figureFirst = mdit().use(figureWithPCaption).use(mdRendererInlineText, option)
@@ -351,11 +392,25 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
       md.renderInline(
         '（figure 1） （fig. 1） (FIG.1) （図a） （図1_1） (Figure A.1）'
           + ' （図１．１） （図Ａ－１） （Figure．1） (Figure.A－1)'
-          + ' （図1：1） (Figure-1) (Figure .1) (Fig-1) (Fig .1)',
+          + ' （図1：1） (Figure-1) (Figure .1) (Fig-1) (Fig .1)'
+          + ' （図3、、4） (Figure 3, 4) (Figure 3, Figure, 4)'
+          + ' （図3，4） (Figure 3， Figure 4)'
+          + ' (Figures, 3 and 4) (Figures 3) (Figures 3, 4)'
+          + ' (Figures 3 & 4) (Figure 3, Fig. 4)'
+          + ' (Figure 3, and Figure 4) (Figures 3, and 4)',
       ),
       '（figure 1） （fig. 1） (FIG.1) （図a） （図1_1） (Figure A.1）'
         + ' （図１．１） （図Ａ－１） （Figure．1） (Figure.A－1)'
-        + ' （図1：1） (Figure-1) (Figure .1) (Fig-1) (Fig .1)',
+        + ' （図1：1） (Figure-1) (Figure .1) (Fig-1) (Fig .1)'
+        + ' （図3、、4） (Figure 3, 4) (Figure 3, Figure, 4)'
+        + ' （図3，4） (Figure 3， Figure 4)'
+        + ' (Figures, 3 and 4) (Figures 3) (Figures 3, 4)'
+        + ' (Figures 3 &amp; 4) (Figure 3, Fig. 4)'
+        + ' (Figure 3, and Figure 4) (Figures 3, and 4)',
+    )
+    assert.strictEqual(
+      md.renderInline('Figures 3 and 4; Figure 3, Figure 4'),
+      'Figures 3 and 4; Figure 3, Figure 4',
     )
     assert.strictEqual(
       md.renderInline('`（図1）` [（図A）](https://example.test/(Figure%201)) <i title="(Figure 2)">x</i>'),
@@ -601,6 +656,24 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     )
   }
 
+  // Escaped markers collapse preceding backslash pairs consistently in both HTML modes.
+  {
+    for (const html of [false, true]) {
+      const md = mdit({ html }).use(mdRendererInlineText, {
+        starComment: true,
+        percentComment: true,
+      })
+      for (const run of [1, 3, 5]) {
+        const slashes = '\\'.repeat(run)
+        const kept = '\\'.repeat(run >> 1)
+        assert.strictEqual(md.renderInline(`前${slashes}★x★`), `前${kept}★x★`)
+        assert.strictEqual(md.renderInline(`前${slashes}%%x%%`), `前${kept}%%x%%`)
+        assert.strictEqual(md.renderInline(`前★x${slashes}★後`), `前★x${kept}★後`)
+        assert.strictEqual(md.renderInline(`前%%x${slashes}%%後`), `前%%x${kept}%%後`)
+      }
+    }
+  }
+
   // html:true with markdown-it-strong-ja: marker-priority output should stay stable
   {
     const mdStrongJaFirst = mdit({ html: true })
@@ -685,6 +758,47 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     )
   }
 
+  // Line/paragraph modes replace inline mode consistently for both HTML modes.
+  {
+    const cases = [
+      [
+        { starComment: true, starCommentLine: true },
+        '通常★部分★\n★行★',
+        '<p>通常★部分★\n<span class="star-comment">★行★</span></p>\n',
+      ],
+      [
+        { percentComment: true, percentCommentLine: true },
+        'normal %%part%%\n%%line%%',
+        '<p>normal %%part%%\n<span class="percent-comment">%%line%%</span></p>\n',
+      ],
+      [
+        { starComment: true, starCommentParagraph: true },
+        '通常★部分★\n\n★段落★',
+        '<p>通常★部分★</p>\n<p><span class="star-comment">★段落★</span></p>\n',
+      ],
+      [
+        { percentComment: true, percentCommentParagraph: true },
+        'normal %%part%%\n\n%%paragraph%%',
+        '<p>normal %%part%%</p>\n<p><span class="percent-comment">%%paragraph%%</span></p>\n',
+      ],
+      [
+        { starComment: true, starCommentParagraph: true, starCommentParagraphClass: true },
+        '★段落★',
+        '<p class="star-comment">★段落★</p>\n',
+      ],
+      [
+        { percentComment: true, percentCommentParagraph: true, percentCommentParagraphClass: true },
+        '%%paragraph%%',
+        '<p class="percent-comment">%%paragraph%%</p>\n',
+      ],
+    ]
+    for (const html of [false, true]) {
+      for (const [option, source, expected] of cases) {
+        assert.strictEqual(mdit({ html }).use(mdRendererInlineText, option).render(source), expected)
+      }
+    }
+  }
+
   // Mixed star/percent line modes share one logical-line scan so deleting one
   // line cannot erase the break boundary needed to classify the next line.
   {
@@ -757,6 +871,23 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
       starCommentParagraph: true,
       starCommentLine: false,
     })
+    const tokens = md.parse(src, {})
+    const deletedInlineIdx = tokens.findIndex((token) => (
+      token.type === 'inline' && token.content === '★以下ソース★'
+    ))
+    assert.ok(deletedInlineIdx > 0)
+    assert.deepStrictEqual(
+      [tokens[deletedInlineIdx - 1], tokens[deletedInlineIdx + 1]].map((token) => ({
+        type: token.type,
+        tag: token.tag,
+        nesting: token.nesting,
+        hidden: token.hidden,
+      })),
+      [
+        { type: 'paragraph_open', tag: 'p', nesting: 1, hidden: true },
+        { type: 'paragraph_close', tag: 'p', nesting: -1, hidden: true },
+      ],
+    )
     assert.strictEqual(
       md.render(src),
       '<h1>タイトル</h1>\n'
@@ -951,6 +1082,31 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     assert.strictEqual(
       mdReuse.core.ruler.__rules__.filter((rule) => rule.name === 'inline_ruler_convert').length,
       1,
+    )
+
+    const disabledFirst = mdit().use(mdRendererInlineText)
+    disabledFirst.use(mdRendererInlineText, { starComment: true, figureReference: true })
+    assert.strictEqual(disabledFirst.renderInline('★note★ （図1）'), '★note★ （図1）')
+    assert.strictEqual(
+      disabledFirst.inline.ruler.__rules__.filter((rule) => rule.name === 'star_percent_comment_preparse').length,
+      0,
+    )
+
+    const retryAfterFailedInstall = mdit()
+    const originalInlineBefore = retryAfterFailedInstall.inline.ruler.before
+    retryAfterFailedInstall.inline.ruler.before = () => {
+      throw new Error('synthetic inline rule registration failure')
+    }
+    assert.throws(
+      () => retryAfterFailedInstall.use(mdRendererInlineText, { starComment: true }),
+      /synthetic inline rule registration failure/,
+    )
+    assert.strictEqual(retryAfterFailedInstall.__rendererInlineTextInstalled, undefined)
+    retryAfterFailedInstall.inline.ruler.before = originalInlineBefore
+    retryAfterFailedInstall.use(mdRendererInlineText, { starComment: true })
+    assert.strictEqual(
+      retryAfterFailedInstall.renderInline('前★note★後'),
+      '前<span class="star-comment">★note★</span>後',
     )
   }
 

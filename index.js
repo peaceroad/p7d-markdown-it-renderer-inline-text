@@ -420,22 +420,24 @@ const hasInlineHtmlTokens = (tokens) => {
   return false
 }
 
+const suppressInlineTokenOutput = (token, metaKey = '') => {
+  if (!token) return
+  token.hidden = true
+  token.content = ''
+  token.tag = ''
+  token.nesting = 0
+  if (token.type !== 'text') {
+    token.type = 'text'
+  }
+  if (metaKey) {
+    token.meta = token.meta || {}
+    token.meta[metaKey] = true
+  }
+}
+
 const hideInlineTokensAfter = (tokens, startIdx, metaKey = '__starCommentDelete') => {
-  let pointer = startIdx
-  while (pointer < tokens.length) {
-    const token = tokens[pointer]
-    if (token) {
-      token.hidden = true
-      token.content = ''
-      token.tag = ''
-      token.nesting = 0
-      if (token.type !== 'text') {
-        token.type = 'text'
-      }
-      token.meta = token.meta || {}
-      token.meta[metaKey] = true
-    }
-    pointer++
+  for (let i = startIdx; i < tokens.length; i++) {
+    suppressInlineTokenOutput(tokens[i], metaKey)
   }
 }
 
@@ -599,7 +601,7 @@ const applyEscapeMetaInlineRule = (state, silent) => {
   if (!isStar && !isPercentPair) return false
 
   const escaped = (run & 1) === 1
-  const keep = escaped ? run - 1 : run >> 1
+  const keep = run >> 1
   const keepStr = keep > 0 ? '\\'.repeat(keep) : ''
 
   if (!silent) {
@@ -1102,27 +1104,16 @@ const findParagraphWrapBounds = (tokens) => {
   return [start, end]
 }
 
-const suppressTokenOutput = (token) => {
-  if (!token) return
-  token.hidden = true
-  token.content = ''
-  token.tag = ''
-  token.nesting = 0
-  if (token.type !== 'text') {
-    token.type = 'text'
-  }
-}
-
 const deleteCommentLine = (tokens, start, end, breakIdx) => {
   tokens.__commentLineDeleteApplied = true
   for (let i = start; i < end; i++) {
-    suppressTokenOutput(tokens[i])
+    suppressInlineTokenOutput(tokens[i])
   }
   const beforeIdx = start - 1
   if (beforeIdx >= 0 && isLineBreakToken(tokens[beforeIdx])) {
-    suppressTokenOutput(tokens[beforeIdx])
+    suppressInlineTokenOutput(tokens[beforeIdx])
   } else if (breakIdx !== -1 && tokens[breakIdx]) {
-    suppressTokenOutput(tokens[breakIdx])
+    suppressInlineTokenOutput(tokens[breakIdx])
   }
 }
 
@@ -1406,7 +1397,7 @@ const findParagraphCloseIndex = (tokens, openIdx) => {
   if (directIdx < tokens.length && tokens[directIdx] && tokens[directIdx].type === 'paragraph_close') {
     return directIdx
   }
-  for (let i = openIdx + 1; i < tokens.length; i++) {
+  for (let i = directIdx + 1; i < tokens.length; i++) {
     const token = tokens[i]
     if (!token) continue
     if (token.type === 'paragraph_close') return i
@@ -1436,19 +1427,12 @@ const addTokenClass = (token, className) => {
   attrs.push(['class', className])
 }
 
-const applyParagraphCommentClasses = (starParagraphClass, percentParagraphClass, tokens, idx) => {
-  if (!starParagraphClass && !percentParagraphClass) {
-    return
+const applyParagraphCommentClasses = (starParagraphClass, percentParagraphClass, paragraphToken, children) => {
+  if (starParagraphClass && isStarCommentParagraph(children)) {
+    addTokenClass(paragraphToken, starParagraphClass)
   }
-  const inlineToken = tokens[idx + 1]
-  if (!inlineToken || inlineToken.type !== 'inline' || !inlineToken.children || !inlineToken.children.length) {
-    return
-  }
-  if (starParagraphClass && isStarCommentParagraph(inlineToken.children)) {
-    addTokenClass(tokens[idx], starParagraphClass)
-  }
-  if (percentParagraphClass && isPercentCommentParagraph(inlineToken.children)) {
-    addTokenClass(tokens[idx], percentParagraphClass)
+  if (percentParagraphClass && isPercentCommentParagraph(children)) {
+    addTokenClass(paragraphToken, percentParagraphClass)
   }
 }
 
@@ -1469,16 +1453,18 @@ const ensureParagraphWrapperCore = (md, starParagraphClass, percentParagraphClas
       if (!inlineToken || inlineToken.type !== 'inline') continue
 
       if (shouldHideParagraphWrapper(inlineToken)) {
-        suppressTokenOutput(token)
+        // Keep block nesting intact; markdown-it uses a hidden closing token
+        // to decide whether the following block needs a separating newline.
+        token.hidden = true
         const closeIdx = findParagraphCloseIndex(tokens, i)
-        if (closeIdx !== -1 && tokens[closeIdx]) {
-          suppressTokenOutput(tokens[closeIdx])
+        if (closeIdx !== -1) {
+          tokens[closeIdx].hidden = true
         }
         continue
       }
 
       if (needsClass) {
-        applyParagraphCommentClasses(starParagraphClass, percentParagraphClass, tokens, i)
+        applyParagraphCommentClasses(starParagraphClass, percentParagraphClass, token, inlineToken.children)
       }
     }
   })
@@ -1678,8 +1664,7 @@ const convertPercentCommentInlineSegment = (segment, deleteMode, percentClass, t
   if (cursor < segment.length) {
     rebuilt += segment.slice(cursor)
   }
-  const hasForceActivePercent = forcedActive && forcedActive.length
-  if (!hasForceActivePercent) {
+  if (!forcedActiveLen && !forcedEscapedLen) {
     return collapseMarkerEscapes(rebuilt, PERCENT_MARKER)
   }
   return rebuilt
@@ -1784,7 +1769,7 @@ const convertStarCommentInlineSegment = (segment, deleteMode, token) => {
   if (cursor < segment.length) {
     rebuilt += segment.slice(cursor)
   }
-  if (!forcedActiveLen) {
+  if (!forcedActiveLen && !forcedEscapedLen) {
     return collapseMarkerEscapes(rebuilt, STAR_CHAR)
   }
   return rebuilt
@@ -1857,11 +1842,13 @@ const compileInlineTokenRunner = (profile) => {
   const htmlEnabled = profile.htmlEnabled
   const rubyEnabled = profile.rubyEnabled
   const starEnabled = profile.starEnabled
+  const starInlineEnabled = profile.starInlineEnabled
   const starLineEnabled = profile.starLineEnabled
   const starParagraphEnabled = profile.starParagraphEnabled
   const starParagraphClassEnabled = profile.starParagraphClassEnabled
   const starDeleteEnabled = profile.starDeleteEnabled
   const percentEnabled = profile.percentEnabled
+  const percentInlineEnabled = profile.percentInlineEnabled
   const percentLineEnabled = profile.percentLineEnabled
   const percentParagraphEnabled = profile.percentParagraphEnabled
   const percentParagraphClassEnabled = profile.percentParagraphClassEnabled
@@ -1964,11 +1951,13 @@ const compileInlineTokenRunner = (profile) => {
 
       const wrapStarParagraphInline = isStarParagraph && !starParagraphClassEnabled
       const wrapPercentParagraphInline = isPercentParagraph && !percentParagraphClassEnabled
-      const paragraphWrapBounds = (wrapStarParagraphInline || wrapPercentParagraphInline)
-        ? findParagraphWrapBounds(children)
-        : [-1, -1]
-      const paragraphWrapStart = paragraphWrapBounds[0]
-      const paragraphWrapEnd = paragraphWrapBounds[1]
+      let paragraphWrapStart = -1
+      let paragraphWrapEnd = -1
+      if (wrapStarParagraphInline || wrapPercentParagraphInline) {
+        const paragraphWrapBounds = findParagraphWrapBounds(children)
+        paragraphWrapStart = paragraphWrapBounds[0]
+        paragraphWrapEnd = paragraphWrapBounds[1]
+      }
 
       for (let j = 0; j < children.length; j++) {
         const token = children[j]
@@ -1993,8 +1982,8 @@ const compileInlineTokenRunner = (profile) => {
           const inPercentLine = !!(percentLineEnabled && meta && meta.__percentLineGlobal)
           const needsWrap = wrapStarParagraphInline || wrapPercentParagraphInline || inStarLine || inPercentLine
           const hasRubyMarker = rubyEnabled && content.indexOf(RUBY_MARK_CHAR) !== -1
-          const hasStarMarker = htmlEnabled && starEnabled && !inStarLine && content.indexOf(STAR_CHAR) !== -1
-          const hasPercentMarker = htmlEnabled && percentEnabled && !inPercentLine && content.indexOf(PERCENT_MARKER) !== -1
+          const hasStarMarker = htmlEnabled && starInlineEnabled && content.indexOf(STAR_CHAR) !== -1
+          const hasPercentMarker = htmlEnabled && percentInlineEnabled && content.indexOf(PERCENT_MARKER) !== -1
           if (!needsWrap && !hasRubyMarker && !hasStarMarker && !hasPercentMarker) {
             continue
           }
@@ -2115,11 +2104,13 @@ const getCompiledInlineTokenRunner = (runnerCache, runtime, htmlEnabled, percent
     htmlEnabled,
     rubyEnabled: runtime.rubyEnabled,
     starEnabled: runtime.starEnabled,
+    starInlineEnabled: runtime.starInlineEnabled,
     starLineEnabled: runtime.starLineEnabled,
     starParagraphEnabled: runtime.starParagraphEnabled,
     starParagraphClassEnabled: runtime.starParagraphClassEnabled,
     starDeleteEnabled: runtime.starDeleteEnabled,
     percentEnabled: runtime.percentEnabled,
+    percentInlineEnabled: runtime.percentInlineEnabled,
     percentLineEnabled: runtime.percentLineEnabled,
     percentParagraphEnabled: runtime.percentParagraphEnabled,
     percentParagraphClassEnabled: runtime.percentParagraphClassEnabled,
@@ -2184,11 +2175,13 @@ function rendererInlineText (md, option = {}) {
     || (starLineEnabled && starDeleteEnabled)
     || (percentParagraphEnabled && percentDeleteEnabled)
     || (percentLineEnabled && percentDeleteEnabled)
-     || starParagraphClassEnabled
-     || percentParagraphClassEnabled
+    || starParagraphClassEnabled
+    || percentParagraphClassEnabled
   )
-  if (!anyEnabled) return
-  md.__rendererInlineTextInstalled = true
+  if (!anyEnabled) {
+    md.__rendererInlineTextInstalled = true
+    return
+  }
 
   if (coreTransformEnabled) {
     patchCoreRulerOrderGuard(md)
@@ -2227,6 +2220,7 @@ function rendererInlineText (md, option = {}) {
     const inlineTokenRunnerCache = []
     safeCoreRule(md, 'inline_ruler_convert', convertInlineTokens(runtime, inlineTokenRunnerCache, percentClass))
   }
+  md.__rendererInlineTextInstalled = true
 }
 
 export default rendererInlineText

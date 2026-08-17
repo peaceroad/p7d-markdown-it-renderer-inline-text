@@ -3,6 +3,7 @@
 ## Purpose / Positioning
 - `index.js` combines inline preparse for literal-priority syntax with core-rule transforms that keep token metadata stable even when other plugins (e.g. `text_join`, `cjk_breaks`) are present.
 - It prioritizes compatibility and robustness with other markdown-it plugins and HTML blocks while keeping performance competitive.
+- Development and the default test suite target `markdown-it` 15.x, while the plugin runtime remains compatible with markdown-it 14.3.0. Do not add a v15-only peer dependency unless v14 support is intentionally dropped.
 
 ## Plugin wiring
 - `rendererInlineText` normalizes options at install time and binds them into installed rule closures.
@@ -20,16 +21,17 @@
 
 ## Runtime compilation
 - `createRuntimePlan` precomputes feature flags, inline-mode flags (`starInlineEnabled` / `percentInlineEnabled`), separate `figureReferenceAutoEnabled` / `figureReferenceManualEnabled` flags, the manual marker-tag policy, and the analyzer-facing `inlineProfileMask` for the current option set. `figureReference` is a shorthand default for both mode flags; explicit mode values override it independently.
+- The effective inline-mode flags are authoritative downstream: line or paragraph mode replaces pair conversion for the same marker in both HTML modes. Do not gate pair conversion with the broader `starEnabled` / `percentEnabled` flags.
 - Inline conversion is compiled lazily per `htmlEnabled` bit and cached in the installed core-rule closure. The runtime profile is fixed per `markdown-it` instance, so repeating it in the closure-local cache key would be redundant.
 - `percentClass` / delete-mode decisions are fixed at install time and propagated into preparse/compiled runners so hot paths avoid repeated option-object reads.
 - Analyzer subpath (`./analyzer`) reuses the same option/runtime semantics without running markdown-it.
 - Shared option/runtime/line-parity helpers live in `src/shared-runtime.js` and are consumed by both `index.js` and `src/analyzer.js` to reduce drift.
-- `parseFigureReferenceLabelAt` owns the shared label grammar; `parseFigureReferenceAt` adds matching ASCII/fullwidth parenthesis checks for auto mode. `Figure` accepts an ASCII-dot or whitespace joint; `Fig` additionally accepts abbreviation-dot plus optional whitespace (`Fig. 1`). Identifiers use ASCII/fullwidth uppercase-letter or digit components joined only by ASCII dot or hyphen; fullwidth separators remain unsupported.
+- `parseFigureReferenceLabelAt` owns the shared label grammar; `parseFigureReferenceAt` adds matching ASCII/fullwidth parenthesis checks for auto mode. `Figure` accepts an ASCII-dot or whitespace joint; `Fig` additionally accepts abbreviation-dot plus optional whitespace (`Fig. 1`). Identifiers use ASCII/fullwidth uppercase-letter or digit components joined only by ASCII dot or hyphen. Japanese lists use `、` with optional repeated `図` (`図3、4`, `図3、図4`). English lists either repeat one singular label form (`Figure 3, Figure 4`) or use plural `Figures` / `Figs` with a final `and` (`Figs. 3, 4, and 5`); an Oxford comma requires at least one preceding intermediate item. Malformed/mixed labels and fullwidth separators remain unsupported.
 - Analyzer exposes windowed/diff-friendly helpers (`analyzeLineWindow`, `expandToParagraphBoundaries`, `shouldFullAnalyze`) for editor integrations.
 
 ## Rendering flow
 - Core rule `convertInlineTokens` dispatches to a precompiled inline runner and mutates tokens in place.
-- Escape sentinels are normalized once per text token; forced-active/escaped indexes live in token.meta. Backslash runs are cached (`__backslashLookup`) to keep escape checks O(n). Sentinels use noncharacter Unicode points (`U+FDD0..U+FDD5`) to reduce collision risk with normal text/control chars.
+- Escape sentinels are normalized once per text token; forced-active/escaped indexes live in token.meta. The early escape rule collapses each backslash pair once, so late converters must not collapse any token carrying either forced-active or forced-escaped metadata again. Backslash runs are cached (`__backslashLookup`) to keep escape checks O(n). Sentinels use noncharacter Unicode points (`U+FDD0..U+FDD5`) to reduce collision risk with normal text/control chars.
 - Backslash lookup uses direct parity scans for short inputs, `Uint16Array` for longer inputs, and auto-switches to `Uint32Array` for very long inputs to avoid run-length overflow.
 - Figure-reference preparse preserves the parentheses as text and emits `figure_reference_open` / `figure_reference_close` tokens around only the recognized inner text. Tags are allowlisted (`span` / `b` / `i`), and the default renderer escapes the class attribute.
 - Manual figure-reference mode runs at the guarded core tail after markdown-it and caption plugins. It retags only exact `**reference**` / `*reference*` token triplets as balanced `figure_reference_open` / `figure_reference_close` pairs. Both use `figureReferenceTag` by default; `figureReferenceManualTagFromMarker: true` maps `**` to `b` and `*` to `i`. The two effective manual tags are precomputed in the compiled runner. Ordinary, underscored, nested/triple, or whitespace-padded emphasis remains untouched. Manual mode deliberately depends on markdown-it's `emphasis` inline rule and is a no-op when that rule is disabled (for example the stock `zero` preset).
@@ -49,6 +51,7 @@
   - HTML escaping (`escapeInlineHtml`) when needed (`&`, `<`, `>`, `"`)
 - In inline mode, comment ranges and figure references are fixed by a shared earliest-valid-candidate preparse before markdown inline formatting, so feature order cannot cause one scanner to consume another feature's earlier marker. An unmatched ★/%% opener is skipped while searching for a later valid figure reference.
 - Line and paragraph modes:
+  - either mode replaces ordinary inline pair conversion for the same marker; marker pairs outside the selected line/paragraph target remain literal.
   - `markCommentLinesGlobal` scans each inline token array once and annotates enabled ★/%% line spans without losing logical break boundaries when either mode deletes a line.
   - line delete mode suppresses line content and adjacent breaks.
   - paragraph delete mode hides remaining inline tokens and sets `__starCommentParagraphDelete` / `__percentCommentParagraphDelete`.
@@ -65,7 +68,7 @@
 - Because conversion is token-based (markdown-it output), behavior across HTML boundaries depends on markdown-it block/inline parsing (e.g. blank-line-separated content inside `<div>` can become inline tokens and thus be converted).
 - `@peaceroad/markdown-it-figure-with-p-caption` runs before replacements, while manual figure retagging stays at the guarded core tail. Plain caption labels are therefore claimed first in either plugin installation order, and generated caption-label tokens are not mistaken for source asterisk markers. A source label such as `**図1**` is not recognized as a caption by that dependency even without this plugin; captions should use a plain label plus the dependency's `bLabel` option.
 - `patchCoreRulerOrderGuard` wraps core-ruler mutators; plugins that mutate `core.ruler.__rules__` directly (without mutators) bypass order-guard reordering.
-- Plugin installation is first-use-wins per `markdown-it` instance; use a fresh instance to change option sets.
+- Plugin installation is first-use-wins per `markdown-it` instance, including a successful first call with every feature disabled; use a fresh instance to change option sets. The installed sentinel is committed after rule registration succeeds so an early setup failure can be retried.
 - Analyzer cache keys are currently line-text based (`lineCache` keyed by the full line string). This is safe for the current line-local cached payloads, but future line-index/context-dependent metadata would require a wider cache key.
 - Regex compatibility fallback is built in:
   - ruby conversion first tries Unicode property escapes (`\p{sc=Han}`) and falls back to BMP Han ranges when unavailable; both patterns support bare shorthand and paired `<ruby>...</ruby>` shorthand with case-insensitive tag matching.
@@ -76,7 +79,7 @@
 - Deep inline-token spot check: `node test/material/perf-inline-tokens.js` (env: `ITER`, `REPEAT`, `REPEAT_HEAVY`).
 - Analyzer hot paths:
   - `scanInlineRanges` scans figure-reference and ruby matches once per line and filters out ranges that overlap already-detected star/percent marker ranges.
-  - `analyzeLines` / `analyzeLineWindow` precompute blank-line flags per target slice to avoid repeated `trim()` work during paragraph-type propagation.
+  - `analyzeLines` / `analyzeLineWindow` allocate and precompute blank-line and paragraph-type arrays only when a paragraph mode is active.
   - `analyzeLineWindow` backtracks only the first partial block to its real paragraph start, keeping paragraph types correct when boundary expansion is disabled or context starts mid-paragraph.
   - `analyzeLines` / `analyzeLineWindow` short-circuit to noop line descriptors when the runtime has no enabled features.
   - Analyzer entry points reuse a module-level default runtime (`createRuntimePlan({})`) when callers omit runtime, avoiding repeated fallback runtime allocations.
@@ -95,4 +98,5 @@
 - Option/edge assertions are separated in `test/option-assertions.js` (called from `test/test.js`).
 - Analyzer API assertions are in `test/analyzer-assertions.js` (called from `test/test.js`).
 - Inline preparse regression coverage includes bracket/link `skipToken` paths (e.g. `a[★b★c`, `[x★y★](...)`, `a[（図1）x`).
-- Figure-reference coverage includes the logged `example-figure-reference.txt` golden fixture, auto/manual/both modes, the `figureReference` both-mode shorthand and per-mode overrides, shared configured tags, opt-in marker-derived manual tags, ASCII/fullwidth identifiers, ASCII separators, spaced/dotted `Figure` / `Fig` forms, mixed ordering with ★/%%, code/link/HTML boundaries, tag/class validation, automatic-figure-only rule installation, and both installation orders with `@peaceroad/markdown-it-figure-with-p-caption`.
+- Comment-option regressions cover inline-versus-line/paragraph exclusivity in both HTML modes, odd backslash runs at opener and closer markers, hidden paragraph token structure, disabled-first installation, and retry after an early registration failure.
+- Figure-reference coverage includes the logged `example-figure-reference.txt` golden fixture, auto/manual/both modes, the `figureReference` both-mode shorthand and per-mode overrides, shared configured tags, opt-in marker-derived manual tags, ASCII/fullwidth identifiers, ASCII separators, Japanese shorthand/repeated-label lists, English repeated-label and plural lists, malformed/mixed list rejection, spaced/dotted `Figure` / `Fig` forms, mixed ordering with ★/%%, code/link/HTML boundaries, tag/class validation, automatic-figure-only rule installation, and both installation orders with `@peaceroad/markdown-it-figure-with-p-caption`.

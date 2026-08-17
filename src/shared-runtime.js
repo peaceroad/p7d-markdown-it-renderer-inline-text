@@ -66,6 +66,80 @@ const consumeFigureReferenceComponent = (text, pos, max) => {
   return pos
 }
 
+const consumeFigureReferenceIdentifier = (text, pos, max) => {
+  pos = consumeFigureReferenceComponent(text, pos, max)
+  if (pos === -1) return -1
+  while (pos < max) {
+    const separatorCode = text.charCodeAt(pos)
+    if (separatorCode !== 45 && separatorCode !== 46) break
+    pos = consumeFigureReferenceComponent(text, pos + 1, max)
+    if (pos === -1) return -1
+  }
+  return pos
+}
+
+const consumeFigureReferenceEnglishLabel = (text, pos, max, label, abbreviated) => {
+  if (pos + label.length > max || !text.startsWith(label, pos)) return -1
+  pos += label.length
+  const delimiterCode = pos < max ? text.charCodeAt(pos) : -1
+  if (delimiterCode === 46) {
+    pos++
+    return abbreviated ? consumeFigureReferenceSpaces(text, pos, max) : pos
+  }
+  const afterSpaces = consumeFigureReferenceSpaces(text, pos, max)
+  return afterSpaces === pos ? -1 : afterSpaces
+}
+
+const consumeFigureReferenceAnd = (text, pos, max) => {
+  if (pos + 3 > max || !text.startsWith('and', pos)) return -1
+  const afterAnd = pos + 3
+  const afterSpaces = consumeFigureReferenceSpaces(text, afterAnd, max)
+  return afterSpaces === afterAnd ? -1 : afterSpaces
+}
+
+const consumeFigureReferenceEnglishList = (text, pos, max, repeatedLabel, abbreviated) => {
+  const requiresFinalAnd = repeatedLabel === null
+  let hasIntermediateItem = false
+  while (pos < max) {
+    let next = pos
+    let finalItem = false
+    let intermediateItem = false
+    if (text.charCodeAt(next) === 44) { // ,
+      next++
+      const afterSpaces = consumeFigureReferenceSpaces(text, next, max)
+      if (afterSpaces === next) return -1
+      next = afterSpaces
+      const afterAnd = consumeFigureReferenceAnd(text, next, max)
+      if (afterAnd !== -1) {
+        // An Oxford comma needs an earlier comma-separated item. For two
+        // items, accept `A and B` or the singular-label form `A, B` only.
+        if (!hasIntermediateItem) return -1
+        next = afterAnd
+        finalItem = true
+      } else {
+        intermediateItem = true
+      }
+    } else {
+      const afterSpaces = consumeFigureReferenceSpaces(text, next, max)
+      if (afterSpaces === next) break
+      next = consumeFigureReferenceAnd(text, afterSpaces, max)
+      if (next === -1) break
+      finalItem = true
+    }
+
+    if (repeatedLabel !== null) {
+      next = consumeFigureReferenceEnglishLabel(text, next, max, repeatedLabel, abbreviated)
+      if (next === -1) return -1
+    }
+    next = consumeFigureReferenceIdentifier(text, next, max)
+    if (next === -1) return -1
+    pos = next
+    if (intermediateItem) hasIntermediateItem = true
+    if (finalItem) return pos
+  }
+  return requiresFinalAnd ? -1 : pos
+}
+
 export const hasFigureReferenceCandidate = (text) => {
   if (typeof text !== 'string') return false
   let pos = text.indexOf('図', 1)
@@ -95,36 +169,48 @@ export const parseFigureReferenceLabelAt = (text, start, max) => {
   let pos = start
   if (text.charCodeAt(pos) === 0x56F3) { // 図
     pos++
+    pos = consumeFigureReferenceIdentifier(text, pos, limit)
+    if (pos === -1) return null
+    while (pos < limit && text.charCodeAt(pos) === 0x3001) { // 、
+      pos++
+      if (pos < limit && text.charCodeAt(pos) === 0x56F3) pos++
+      pos = consumeFigureReferenceIdentifier(text, pos, limit)
+      if (pos === -1) return null
+    }
+    return { start, end: pos }
   } else {
+    let label = ''
     let abbreviated = false
-    if (pos + 6 <= limit && text.startsWith('Figure', pos)) {
-      pos += 6
+    let plural = false
+    if (pos + 7 <= limit && text.startsWith('Figures', pos)) {
+      label = 'Figures'
+      plural = true
+    } else if (pos + 6 <= limit && text.startsWith('Figure', pos)) {
+      label = 'Figure'
+    } else if (pos + 4 <= limit && text.startsWith('Figs', pos)) {
+      label = 'Figs'
+      abbreviated = true
+      plural = true
     } else if (pos + 3 <= limit && text.startsWith('Fig', pos)) {
-      pos += 3
+      label = 'Fig'
       abbreviated = true
     } else {
       return null
     }
-    const delimiterCode = pos < limit ? text.charCodeAt(pos) : -1
-    if (delimiterCode === 46) {
-      pos++
-      if (abbreviated) pos = consumeFigureReferenceSpaces(text, pos, limit)
-    } else {
-      const afterSpaces = consumeFigureReferenceSpaces(text, pos, limit)
-      if (afterSpaces === pos) return null
-      pos = afterSpaces
-    }
-  }
-
-  pos = consumeFigureReferenceComponent(text, pos, limit)
-  if (pos === -1) return null
-  while (pos < limit) {
-    const separatorCode = text.charCodeAt(pos)
-    if (separatorCode !== 45 && separatorCode !== 46) break
-    pos = consumeFigureReferenceComponent(text, pos + 1, limit)
+    pos = consumeFigureReferenceEnglishLabel(text, pos, limit, label, abbreviated)
     if (pos === -1) return null
+    pos = consumeFigureReferenceIdentifier(text, pos, limit)
+    if (pos === -1) return null
+    pos = consumeFigureReferenceEnglishList(
+      text,
+      pos,
+      limit,
+      plural ? null : label,
+      abbreviated,
+    )
+    if (pos === -1) return null
+    return { start, end: pos }
   }
-  return { start, end: pos }
 }
 
 export const parseFigureReferenceAt = (text, start, max) => {

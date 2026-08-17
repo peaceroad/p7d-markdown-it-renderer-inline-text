@@ -22,9 +22,9 @@
   "repository": "https://github.com/peaceroad/p7d-markdown-it-renderer-inline-text",
   "license": "MIT",
   "devDependencies": {
-    "@peaceroad/markdown-it-cjk-breaks-mod": "^0.1.14",
-    "@peaceroad/markdown-it-figure-with-p-caption": "^0.18.0",
-    "@peaceroad/markdown-it-strong-ja": "^0.9.4",
-    "markdown-it": "^14.3.0"
+    "@peaceroad/markdown-it-cjk-breaks-mod": "^0.2.0",
+    "@peaceroad/markdown-it-figure-with-p-caption": "^0.20.0",
+    "@peaceroad/markdown-it-strong-ja": "^0.10.0",
+    "markdown-it": "^15.0.0"
   }
 }

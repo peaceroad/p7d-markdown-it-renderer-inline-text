@@ -138,7 +138,9 @@ export const runAnalyzerAssertions = ({ mdit, mdRendererInlineText }) => {
     const ranges = scanInlineRanges(
       '前（図1）（図１）（図A）（図Ａ）（図1.1）（図A.1）（図1-1）（図A-1）'
         + ' (Figure 1)（Figure A.1）(Figure.1)(Figure.A-1)'
-        + '（Figure.A.1）(Fig 1)(Fig.1)(Fig. A-1)（Fig.A.1）後',
+        + '（Figure.A.1）(Fig 1)(Fig.1)(Fig. A-1)（Fig.A.1）'
+        + '（図3、4）（図A-1、図B.2）(Figure 3, Figure 4)'
+        + '(Figures 5 and 6)(Figs. 7, 8, and 9)後',
       runtime,
     )
     assert.deepStrictEqual(
@@ -161,11 +163,21 @@ export const runAnalyzerAssertions = ({ mdit, mdRendererInlineText }) => {
         ['figure-reference', '(Fig.1)'],
         ['figure-reference', '(Fig. A-1)'],
         ['figure-reference', '（Fig.A.1）'],
+        ['figure-reference', '（図3、4）'],
+        ['figure-reference', '（図A-1、図B.2）'],
+        ['figure-reference', '(Figure 3, Figure 4)'],
+        ['figure-reference', '(Figures 5 and 6)'],
+        ['figure-reference', '(Figs. 7, 8, and 9)'],
       ],
     )
     assert.deepStrictEqual(
       scanInlineRanges(
-        '（図１．１）（図Ａ－１）（Figure．1）(Figure.A－1)（図1：1）(fig. 1)(FIG.1)',
+        '（図１．１）（図Ａ－１）（Figure．1）(Figure.A－1)（図1：1）(fig. 1)(FIG.1)'
+          + '（図3、、4）(Figure 3, 4)(Figure 3, Figure, 4)'
+          + '（図3，4）(Figure 3， Figure 4)'
+          + '(Figures, 3 and 4)(Figures 3)(Figures 3, 4)'
+          + '(Figures 3 & 4)(Figure 3, Fig. 4)'
+          + '(Figure 3, and Figure 4)(Figures 3, and 4)',
         runtime,
       ),
       [],
@@ -176,7 +188,8 @@ export const runAnalyzerAssertions = ({ mdit, mdRendererInlineText }) => {
     const runtime = createRuntimePlan({ figureReferenceManual: true })
     assert.deepStrictEqual(
       scanInlineRanges(
-        '前 **図1** *Figure.A.1* ★**図2**★ %%*Fig. 3*%% **図a** ***図1***',
+        '前 **図1** *Figure.A.1* **図3、図4** *Figures 5 and 6*'
+          + ' ★**図2**★ %%*Fig. 3*%% **図a** ***図1***',
         createRuntimePlan({
           figureReferenceManual: true,
           starComment: true,
@@ -186,6 +199,8 @@ export const runAnalyzerAssertions = ({ mdit, mdRendererInlineText }) => {
       [
         ['figure-reference', '**図1**'],
         ['figure-reference', '*Figure.A.1*'],
+        ['figure-reference', '**図3、図4**'],
+        ['figure-reference', '*Figures 5 and 6*'],
         ['star', '★**図2**★'],
         ['percent', '%%*Fig. 3*%%'],
       ],

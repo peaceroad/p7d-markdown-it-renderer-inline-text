@@ -386,37 +386,31 @@ const scanInlineRanges = (text, runtime) => {
   )
   const protectedRanges = mergeSortedRanges(markerRanges, figureReferenceRanges)
 
-  let rubyRanges = null
-  if (hasRuby) {
-    const scannedRubyRanges = []
-    scanRubyRangesInSegment(src, 0, src.length, scannedRubyRanges)
-    if (!scannedRubyRanges.length) {
-      rubyRanges = scannedRubyRanges
-    } else if (!protectedRanges.length) {
-      rubyRanges = scannedRubyRanges
-    } else {
-      rubyRanges = []
-      let protectedIdx = 0
-      for (let i = 0; i < scannedRubyRanges.length; i++) {
-        const rubyRange = scannedRubyRanges[i]
-        while (
-          protectedIdx < protectedRanges.length
-          && protectedRanges[protectedIdx].end <= rubyRange.start
-        ) {
-          protectedIdx++
-        }
-        if (
-          protectedIdx < protectedRanges.length
-          && protectedRanges[protectedIdx].start < rubyRange.end
-        ) {
-          continue
-        }
-        rubyRanges.push(rubyRange)
-      }
-    }
-  }
+  if (!hasRuby) return protectedRanges
+  const scannedRubyRanges = []
+  scanRubyRangesInSegment(src, 0, src.length, scannedRubyRanges)
+  if (!scannedRubyRanges.length) return protectedRanges
+  if (!protectedRanges.length) return scannedRubyRanges
 
-  if (!rubyRanges || !rubyRanges.length) return protectedRanges
+  const rubyRanges = []
+  let protectedIdx = 0
+  for (let i = 0; i < scannedRubyRanges.length; i++) {
+    const rubyRange = scannedRubyRanges[i]
+    while (
+      protectedIdx < protectedRanges.length
+      && protectedRanges[protectedIdx].end <= rubyRange.start
+    ) {
+      protectedIdx++
+    }
+    if (
+      protectedIdx < protectedRanges.length
+      && protectedRanges[protectedIdx].start < rubyRange.end
+    ) {
+      continue
+    }
+    rubyRanges.push(rubyRange)
+  }
+  if (!rubyRanges.length) return protectedRanges
   return mergeSortedRanges(protectedRanges, rubyRanges)
 }
 
@@ -526,16 +520,19 @@ const analyzeLines = (lines, runtime, prevState = null) => {
   const cacheLimit = DEFAULT_CACHE_SIZE_LIMIT
   const lineCache = getReusableLineCache(prevState, activeRuntime.inlineProfileMask)
   const results = new Array(lineCount)
-  const paragraphTypes = new Array(lineCount)
-  const blankFlags = new Array(lineCount)
+  const detectParagraphs = activeRuntime.starParagraphEnabled || activeRuntime.percentParagraphEnabled
+  let paragraphTypes = null
   let cacheHits = 0
 
-  for (let i = 0; i < lineCount; i++) {
-    blankFlags[i] = isBlankLine(srcLines[i])
+  if (detectParagraphs) {
+    paragraphTypes = new Array(lineCount)
+    const blankFlags = new Array(lineCount)
+    for (let i = 0; i < lineCount; i++) {
+      blankFlags[i] = isBlankLine(srcLines[i])
+    }
+    // Paragraph detection: first non-empty line in each blank-line separated block.
+    fillParagraphTypes(srcLines, srcLines, blankFlags, activeRuntime, 0, lineCount, paragraphTypes)
   }
-
-  // Paragraph detection: first non-empty line in each blank-line separated block.
-  fillParagraphTypes(srcLines, srcLines, blankFlags, activeRuntime, 0, lineCount, paragraphTypes)
 
   for (let i = 0; i < lineCount; i++) {
     const line = srcLines[i]
@@ -551,7 +548,7 @@ const analyzeLines = (lines, runtime, prevState = null) => {
       text: line,
       inlineRanges: base.inlineRanges,
       lineModeRange: base.lineModeRange,
-      paragraphType: paragraphTypes[i] || null,
+      paragraphType: paragraphTypes ? (paragraphTypes[i] || null) : null,
     }
   }
 
@@ -591,18 +588,22 @@ const analyzeLineWindow = (lines, runtime, fromLine, toLine, prevState = null, o
   const lineCache = getReusableLineCache(prevState, activeRuntime.inlineProfileMask)
   const windowLength = Math.max(0, to - from)
   const results = new Array(windowLength)
-  const paragraphTypes = new Array(windowLength)
+  const detectParagraphs = activeRuntime.starParagraphEnabled || activeRuntime.percentParagraphEnabled
+  let paragraphTypes = null
   const windowLines = new Array(windowLength)
-  const blankFlags = new Array(windowLength)
+  const blankFlags = detectParagraphs ? new Array(windowLength) : null
   let cacheHits = 0
 
   for (let i = 0; i < windowLength; i++) {
     const line = toText(srcLines[from + i])
     windowLines[i] = line
-    blankFlags[i] = isBlankLine(line)
+    if (blankFlags) blankFlags[i] = isBlankLine(line)
   }
 
-  fillParagraphTypes(srcLines, windowLines, blankFlags, activeRuntime, from, to, paragraphTypes)
+  if (blankFlags) {
+    paragraphTypes = new Array(windowLength)
+    fillParagraphTypes(srcLines, windowLines, blankFlags, activeRuntime, from, to, paragraphTypes)
+  }
 
   for (let i = from; i < to; i++) {
     const line = windowLines[i - from]
@@ -618,7 +619,7 @@ const analyzeLineWindow = (lines, runtime, fromLine, toLine, prevState = null, o
       text: line,
       inlineRanges: base.inlineRanges,
       lineModeRange: base.lineModeRange,
-      paragraphType: paragraphTypes[i - from] || null,
+      paragraphType: paragraphTypes ? (paragraphTypes[i - from] || null) : null,
     }
   }
 

@@ -214,11 +214,11 @@
 [HTML]
 <p>文章中★の<span>スターコメント</span>\★は処理されます。</p>
 [HTML:false]
-<p>文章中★の&lt;span&gt;スターコメント&lt;/span&gt;\\★は処理されます。</p>
+<p>文章中★の&lt;span&gt;スターコメント&lt;/span&gt;\★は処理されます。</p>
 [HTML:delete]
 <p>文章中★の<span>スターコメント</span>\★は処理されます。</p>
 [HTML:deletefalse]
-<p>文章中★の&lt;span&gt;スターコメント&lt;/span&gt;\\★は処理されます。</p>
+<p>文章中★の&lt;span&gt;スターコメント&lt;/span&gt;\★は処理されます。</p>
 
 [Markdown]
 文章中の`★`スターコメント`★`は処理されます。

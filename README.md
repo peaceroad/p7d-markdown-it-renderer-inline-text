@@ -97,31 +97,51 @@ Output: <p>See (<span class="f-ref">Figure 1-1</span>) and (<span class="f-ref">
 Input: See (Fig. 1), (Fig.A-1), and (Figure.A.1).
 Output: <p>See (<span class="f-ref">Fig. 1</span>), (<span class="f-ref">Fig.A-1</span>), and (<span class="f-ref">Figure.A.1</span>).</p>
 
+Input: 詳細は（図3、4）と（図A-1、図B-1）を参照してください。
+Output: <p>詳細は（<span class="f-ref">図3、4</span>）と（<span class="f-ref">図A-1、図B-1</span>）を参照してください。</p>
+
+Input: See (Figure 3, Figure 4) and (Figs. 5 and 6).
+Output: <p>See (<span class="f-ref">Figure 3, Figure 4</span>) and (<span class="f-ref">Figs. 5 and 6</span>).</p>
+
 Input: 詳細は（**図1**）と **図A.1** を参照してください。
 Output: <p>詳細は（<span class="f-ref">図1</span>）と <span class="f-ref">図A.1</span> を参照してください。</p>
 
-Input: See *Figure A* and *Fig. 1*.
-Output: <p>See <span class="f-ref">Figure A</span> and <span class="f-ref">Fig. 1</span>.</p>
+Input: See *Figure A* and **Figures 3 and 4**.
+Output: <p>See <span class="f-ref">Figure A</span> and <span class="f-ref">Figures 3 and 4</span>.</p>
 ```
 
 Recognized forms:
 
 - Parentheses must be a matching `(...)` or `（...）` pair.
 - Japanese references start with `図` and have no intervening space.
-- English references start with case-sensitive `Figure` or `Fig`.
-- `Figure` is followed by either an ASCII dot or one or more spaces, tabs, or
-  fullwidth spaces.
-- `Fig` is followed by one or more such spaces, or by an ASCII dot with
-  optional spaces after it. This covers `Fig 1`, `Fig.1`, and `Fig. 1`.
+- A Japanese reference can list identifiers with `、`; `図` may be omitted or
+  repeated after the separator. This covers `図3、4`, `図3、図4`, and mixed
+  identifiers such as `図A-1、B-1、図C.1`.
+- English references start with case-sensitive `Figure`, `Figures`, `Fig`, or
+  `Figs`.
+- `Figure` / `Figures` are followed by either an ASCII dot or one or more
+  spaces, tabs, or fullwidth spaces.
+- `Fig` / `Figs` are followed by one or more such spaces, or by an ASCII dot
+  with optional spaces after it. This covers `Fig 1`, `Fig.1`, and `Fig. 1`.
+- Singular English labels can be repeated in a comma/`and` list, such as
+  `Figure 3, Figure 4` or `Fig. 3 and Fig. 4`. The same label form must be used
+  for every item.
+- Plural `Figures` / `Figs` require at least two identifiers and a final
+  `and`; intermediate identifiers are optional, and lists of three or more
+  may use an Oxford comma. This covers `Figures 3 and 4`, `Figures 3, 4 and 5`, and
+  `Figs. 3, 4, and 5`.
 - Each identifier component is either one ASCII/fullwidth uppercase letter or
   one or more ASCII/fullwidth digits.
 - Components can be joined with ASCII `.` or `-`.
 
 Examples include `図1`, `図１`, `図A`, `図Ａ`, `図1.1`, `図A.1`, `図1-1`,
 `図A-1`, `Figure 1`, `Figure A.1`, `Figure.1`, `Figure.A-1`, and
-`Figure.A.1`, `Fig 1`, `Fig.1`, `Fig. 1`, and `Fig.A-1`. Lowercase aliases
-such as `figure` / `fig` and all-uppercase `FIG` are not recognized. Fullwidth
-separators such as `．`, `－`, and `：` are intentionally not recognized.
+`Figure.A.1`, `Fig 1`, `Fig.1`, `Fig. 1`, and `Fig.A-1`. A recognized list is
+wrapped as one reference phrase rather than one element per identifier.
+Lowercase aliases such as `figure` / `fig` and all-uppercase `FIG` are not
+recognized. Fullwidth separators such as `．`, `－`, `：`, and `，` are
+intentionally not recognized. English shorthand without a repeated or plural
+label, such as `Figure 3, 4`, is also left unchanged.
 
 Both modes default to `<span class="f-ref">`. Use `figureReferenceTag` to select
 `span`, `b`, or `i` for both. Set `figureReferenceManualTagFromMarker: true`
@@ -182,6 +202,7 @@ Behavior summary (without examples):
 
 - Pair matching is per marker type, so `★...★` and `%%...%%` are handled independently.
 - Escaped markers (odd backslash parity) stay as plain text.
+- In a backslash run before a marker, each pair produces one literal backslash; an unpaired final backslash escapes the marker. This is consistent for `html: false` and `html: true`.
 - In default span mode, matched ranges are wrapped and preserved in output.
 - In delete mode, only the enabled marker type is removed from output.
 - In inline mode, marker ranges are fixed by preparse before markdown inline formatting.
@@ -291,10 +312,10 @@ Output: <p class="star-comment">★本日は売り切れ次第終了です。</p
   Enable both automatic and manual figure-reference conversion. It supplies the default for each mode-specific option.
 
 - `figureReferenceAuto` (default: value of `figureReference`)
-  Automatically decorate recognized `図...`, `Figure...`, and `Fig...` references inside paired parentheses. An explicit value overrides `figureReference` for this mode.
+  Automatically decorate recognized single or listed `図...`, `Figure...` / `Figures...`, and `Fig...` / `Figs...` references inside paired parentheses. An explicit value overrides `figureReference` for this mode.
 
 - `figureReferenceManual` (default: value of `figureReference`)
-  Convert exact `**reference**` / `*reference*` author markers with the configured reference tag and class. An explicit value overrides `figureReference` for this mode.
+  Convert exact single or listed `**reference**` / `*reference*` author markers with the configured reference tag and class. An explicit value overrides `figureReference` for this mode.
 
 - `figureReferenceTag` (default: `"span"`)
   Output tag for automatic and manual references. Allowed values are `"span"`, `"b"`, and `"i"`.
@@ -342,6 +363,7 @@ Notes:
 
 - If `starCommentLine` is `true`, `starCommentParagraph` is disabled.
 - If `percentCommentLine` is `true`, `percentCommentParagraph` is disabled.
+- Line and paragraph modes replace inline pair conversion for the same marker. A matching line or paragraph is wrapped only once, while marker pairs outside that mode's target remain literal.
 - Star and percent line modes can be enabled together; mixed ★/%% lines are classified independently, including delete mode.
 - `percentClass` is escaped via `md.utils.escapeHtml`.
 - `figureReferenceTag` is validated at setup time; token attribute rendering escapes `figureReferenceClass`.
@@ -439,6 +461,7 @@ Output:
 
 ### markdown-it Compatibility
 
+- Tested with `markdown-it` 14.3.0 and 15.0.0.
 - Ruby and comment conversion run as core transforms and may rewrite `text` tokens to `html_inline`; figure references are emitted by inline preparse.
 - If another plugin expects raw `text` only, run that plugin earlier or support `html_inline`.
 - Designed to coexist with `text_join` / `cjk_breaks` by forcing conversion at the tail of core processing.
