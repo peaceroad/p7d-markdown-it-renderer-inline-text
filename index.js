@@ -4,6 +4,7 @@ import {
   PERCENT_CHAR,
   PERCENT_CHAR_CODE,
   PERCENT_MARKER,
+  DEFAULT_STAR_CLASS,
   DEFAULT_PERCENT_CLASS,
   RUBY_MARK_CHAR,
   hasFigureReferenceCandidate,
@@ -14,25 +15,24 @@ import {
   countBackslashesBefore,
   createBackslashLookup,
   createRubyRegExp,
-  lineStartsWithStar as sharedLineStartsWithStar,
-  lineStartsWithPercent as sharedLineStartsWithPercent,
-  createRuntimePlan as createSharedRuntimePlan,
+  isValidExplicitRubyField,
+  collectRubyWrapperPairsInLowerText,
+  createRuntimePlan,
 } from './src/shared-runtime.js'
 
-const STAR_COMMENT_LINE_META_KEY = 'starCommentLineDelete'
 // Internal sentinels keep escape parity and raw-angle masking stable across text_join merges.
 // Use noncharacter code points to minimize collisions with user text and toolchain control-char handling.
 const ESCAPED_STAR_SENTINEL = '\uFDD0'
-const ACTIVE_STAR_SENTINEL = '\uFDD1'
 const ESCAPED_PERCENT_SENTINEL = '\uFDD2'
-const ACTIVE_PERCENT_SENTINEL = '\uFDD3'
 const RAW_HTML_LT_SENTINEL = '\uFDD4'
 const RAW_HTML_GT_SENTINEL = '\uFDD5'
+const COMMENT_LINE_CORE_READY = Symbol('commentLineCoreReady')
+const PARAGRAPH_WRAPPER_ADJUST_NEEDED = Symbol('paragraphWrapperAdjustNeeded')
+const STAR_COMMENT_OPEN_TAG = '<span class="' + DEFAULT_STAR_CLASS + '">'
 const MASKED_RUBY_OPEN_TOKEN = (RAW_HTML_LT_SENTINEL + 'ruby' + RAW_HTML_GT_SENTINEL).toLowerCase()
 const MASKED_RUBY_CLOSE_TOKEN = (RAW_HTML_LT_SENTINEL + '/ruby' + RAW_HTML_GT_SENTINEL).toLowerCase()
 const MASKED_RUBY_OPEN_TOKEN_LEN = MASKED_RUBY_OPEN_TOKEN.length
 const MASKED_RUBY_CLOSE_TOKEN_LEN = MASKED_RUBY_CLOSE_TOKEN.length
-const PERCENT_COMMENT_LINE_META_KEY = 'percentCommentLineDelete'
 const INLINE_HTML_TAG_REGEXP = /^<\s*(\/)?\s*([A-Za-z][\w:-]*)/i
 const INLINE_HTML_SELF_CLOSE_REGEXP = /\/>\s*$/
 const INLINE_HTML_VOID_TAGS = new Set([
@@ -40,8 +40,6 @@ const INLINE_HTML_VOID_TAGS = new Set([
   'meta', 'param', 'source', 'track', 'wbr',
 ])
 const INLINE_HTML_RAW_TEXT_TAGS = new Set(['script', 'style', 'textarea', 'title'])
-const INLINE_RUBY_OPEN_TAG_REGEXP = /^<\s*ruby\s*>$/i
-const INLINE_RUBY_CLOSE_TAG_REGEXP = /^<\s*\/\s*ruby\s*>$/i
 const HTML_AMP_REGEXP = /&/g
 const HTML_LT_NONTAG_REGEXP = /<(?!\/?[\w\s="/.':;#-\/\?]+>)/g
 const HTML_EMPTY_TAG_REGEXP = /<(\/?)>/g
@@ -57,7 +55,7 @@ const SPECIAL_HTML_UNCLOSED = -2
 const HTML_GT_NONTAG_REGEXP = (() => {
   try {
     return new RegExp("(?<!<\\/?[\\w\\s=\"/.':;#-\\/\\?]+)>(?![^<]*>)", 'g')
-  } catch (err) {
+  } catch {
     return null
   }
 })()
@@ -72,19 +70,130 @@ const fallbackEscapeHtml = (value) => {
     .replace(/>/g, '&gt;')
 }
 
-const escapeTextContent = (value) => {
-  return String(value)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
+const getLiteralInlineRuleContext = (md) => {
+  const rules = md && md.inline && md.inline.ruler && md.inline.ruler.__rules__
+  const context = {
+    htmlRule: null,
+    entityRule: null,
+  }
+  if (!rules) return context
+  for (let i = 0; i < rules.length; i++) {
+    const rule = rules[i]
+    if (!rule || rule.enabled === false || typeof rule.fn !== 'function') continue
+    if (rule.name === 'html_inline') {
+      context.htmlRule = rule.fn
+    } else if (rule.name === 'entity') {
+      context.entityRule = rule.fn
+    }
+    if (context.htmlRule && context.entityRule) break
+  }
+  return context
 }
 
-const normalizePercentClass = (escapeHtml, value) => {
-  const raw = typeof value === 'string' ? value.trim() : ''
-  const normalized = raw || DEFAULT_PERCENT_CLASS
-  return {
-    raw: normalized,
-    escaped: escapeHtml(normalized),
+const createLiteralSegmentProcessor = (md) => {
+  const escapeHtml = md && md.utils && typeof md.utils.escapeHtml === 'function'
+    ? md.utils.escapeHtml
+    : fallbackEscapeHtml
+  let cachedRulerState = null
+  let cachedRuleContext = null
+
+  // Marker contents keep Markdown delimiters literal, but valid inline HTML
+  // and character references follow the active markdown-it preset. Calling
+  // only these two stock rules avoids reparsing emphasis, links, or code.
+  // A null result means preserved source HTML would cross the generated
+  // wrapper boundary, so the owning preparse rule must fail closed.
+  return (value, parserState, render = true) => {
+    const src = String(value)
+    if (!src) return ''
+    const rulerState = md && md.inline && md.inline.ruler
+      ? md.inline.ruler.__cache__
+      : null
+    if (!cachedRuleContext || cachedRulerState !== rulerState) {
+      cachedRulerState = rulerState
+      cachedRuleContext = getLiteralInlineRuleContext(md)
+    }
+    const { htmlRule, entityRule } = cachedRuleContext
+    const activeHtmlRule = md && md.options && md.options.html ? htmlRule : null
+    const activeEntityRule = render ? entityRule : null
+    const StateInline = md && md.inline && md.inline.State
+    if (typeof StateInline !== 'function') {
+      // Rendering can safely escape everything without the private State
+      // constructor. Delete mode has no equivalent fallback when source HTML
+      // may survive in the host parser, so preserve the marker pair instead.
+      if (!render && activeHtmlRule && src.indexOf('<') !== -1) return null
+      return render ? escapeHtml(src) : ''
+    }
+    if (!htmlRule && (!render || !entityRule)) {
+      return render ? escapeHtml(src) : ''
+    }
+    const hasHtmlCandidate = !!activeHtmlRule && src.indexOf('<') !== -1
+    const hasEntityCandidate = !!activeEntityRule && src.indexOf('&') !== -1
+    if (!hasHtmlCandidate && !hasEntityCandidate) {
+      if (!render) return ''
+      if (
+        src.indexOf('&') === -1
+        && src.indexOf('<') === -1
+        && src.indexOf('>') === -1
+        && src.indexOf('"') === -1
+      ) {
+        return src
+      }
+      return escapeHtml(src)
+    }
+    const tokens = []
+    const state = new StateInline(src, md, (parserState && parserState.env) || {}, tokens)
+    if (parserState && typeof parserState.linkLevel === 'number') {
+      state.linkLevel = parserState.linkLevel
+    }
+    let htmlTagStack = null
+    let rawTextTag = ''
+    let out = ''
+    let cursor = 0
+    while (cursor < src.length) {
+      const code = src.charCodeAt(cursor)
+      const rule = code === 60 ? activeHtmlRule : (code === 38 ? activeEntityRule : null)
+      if (rule) {
+        state.pos = cursor
+        const tokenStart = tokens.length
+        if (rule(state, false) && state.pos > cursor) {
+          if (tokens.length === tokenStart) {
+            if (render) out += escapeHtml(src.slice(cursor, state.pos))
+          } else {
+            for (let i = tokenStart; i < tokens.length; i++) {
+              const token = tokens[i]
+              if (token.type === 'html_inline') {
+                const info = getInlineHtmlTagInfo(token.content)
+                if (info) {
+                  if (!htmlTagStack) htmlTagStack = []
+                  rawTextTag = updateInlineHtmlBalance(htmlTagStack, rawTextTag, info)
+                  if (rawTextTag === null) return null
+                }
+                if (render) out += token.content
+              } else if (render) {
+                out += escapeHtml(token.content)
+              }
+            }
+          }
+          cursor = state.pos
+          continue
+        }
+        tokens.length = tokenStart
+      }
+
+      let end = cursor + 1
+      while (end < src.length) {
+        const next = src.charCodeAt(end)
+        if ((next === 60 && activeHtmlRule) || (next === 38 && activeEntityRule)) break
+        end++
+      }
+      if (render) out += escapeHtml(src.slice(cursor, end))
+      cursor = end
+    }
+    if (htmlTagStack && htmlTagStack.length) return null
+    if (render && parserState && typeof parserState.linkLevel === 'number') {
+      parserState.linkLevel = state.linkLevel
+    }
+    return out
   }
 }
 
@@ -134,37 +243,46 @@ const restoreMaskedRubyTags = (value) => {
     if (pos < 0 || pos + len > value.length) return false
     return value.slice(pos, pos + len).toLowerCase() === token
   }
-  const findToken = (from, token, len) => {
-    let pos = value.indexOf(RAW_HTML_LT_SENTINEL, from)
-    while (pos !== -1) {
-      if (matchesTokenAt(pos, token, len)) return pos
-      pos = value.indexOf(RAW_HTML_LT_SENTINEL, pos + 1)
+  const openStack = []
+  let replacements = null
+  let pos = value.indexOf(RAW_HTML_LT_SENTINEL)
+  while (pos !== -1) {
+    if (matchesTokenAt(pos, MASKED_RUBY_OPEN_TOKEN, MASKED_RUBY_OPEN_TOKEN_LEN)) {
+      openStack.push(pos)
+      pos = value.indexOf(RAW_HTML_LT_SENTINEL, pos + MASKED_RUBY_OPEN_TOKEN_LEN)
+      continue
     }
-    return -1
+    if (
+      openStack.length
+      && matchesTokenAt(pos, MASKED_RUBY_CLOSE_TOKEN, MASKED_RUBY_CLOSE_TOKEN_LEN)
+    ) {
+      const openPos = openStack.pop()
+      if (!replacements) replacements = new Map()
+      replacements.set(openPos, '<ruby>')
+      replacements.set(pos, '</ruby>')
+      pos = value.indexOf(RAW_HTML_LT_SENTINEL, pos + MASKED_RUBY_CLOSE_TOKEN_LEN)
+      continue
+    }
+    pos = value.indexOf(RAW_HTML_LT_SENTINEL, pos + 1)
   }
+  if (!replacements) return value
 
   let out = ''
-  let i = 0
-  while (i < value.length) {
-    const openPos = findToken(i, MASKED_RUBY_OPEN_TOKEN, MASKED_RUBY_OPEN_TOKEN_LEN)
-    if (openPos === -1) {
-      out += value.slice(i)
-      break
+  let cursor = 0
+  pos = value.indexOf(RAW_HTML_LT_SENTINEL)
+  while (pos !== -1) {
+    const replacement = replacements.get(pos)
+    if (!replacement) {
+      pos = value.indexOf(RAW_HTML_LT_SENTINEL, pos + 1)
+      continue
     }
-    out += value.slice(i, openPos)
-    const contentStart = openPos + MASKED_RUBY_OPEN_TOKEN_LEN
-
-    // Restore only full <ruby>...</ruby> pairs.
-    const closePos = findToken(contentStart, MASKED_RUBY_CLOSE_TOKEN, MASKED_RUBY_CLOSE_TOKEN_LEN)
-    if (closePos === -1) {
-      out += value.slice(openPos)
-      break
-    }
-
-    out += '<ruby>' + value.slice(contentStart, closePos) + '</ruby>'
-    i = closePos + MASKED_RUBY_CLOSE_TOKEN_LEN
+    out += value.slice(cursor, pos) + replacement
+    cursor = pos + (replacement === '<ruby>'
+      ? MASKED_RUBY_OPEN_TOKEN_LEN
+      : MASKED_RUBY_CLOSE_TOKEN_LEN)
+    pos = value.indexOf(RAW_HTML_LT_SENTINEL, cursor)
   }
-  return out
+  return out + value.slice(cursor)
 }
 
 const getHtmlEntityFlags = (value) => {
@@ -179,10 +297,19 @@ const getHtmlEntityFlags = (value) => {
 
 const detectRubyWrapper = (tokens, idx) => {
   if (!tokens[idx - 1] || !tokens[idx + 1]) return false
-  return tokens[idx - 1].type === 'html_inline'
-    && INLINE_RUBY_OPEN_TAG_REGEXP.test(tokens[idx - 1].content || '')
-    && tokens[idx + 1].type === 'html_inline'
-    && INLINE_RUBY_CLOSE_TAG_REGEXP.test(tokens[idx + 1].content || '')
+  const meta = tokens[idx] && tokens[idx].meta
+  if (!meta || meta.__pairedRubyHtmlDepth !== 1) return false
+  const openInfo = getRawInlineHtmlTagInfo(tokens[idx - 1])
+  const closeInfo = getRawInlineHtmlTagInfo(tokens[idx + 1])
+  return !!(
+    openInfo
+    && openInfo.tagName === 'ruby'
+    && !openInfo.isClosing
+    && !openInfo.isSelfClosing
+    && closeInfo
+    && closeInfo.tagName === 'ruby'
+    && closeInfo.isClosing
+  )
 }
 
 const findSpecialHtmlEnd = (value, start) => {
@@ -226,6 +353,20 @@ const getInlineHtmlTagInfo = (tag) => {
     isSelfClosing = INLINE_HTML_SELF_CLOSE_REGEXP.test(tag)
   }
   return { isClosing, tagName, isVoid, isSelfClosing }
+}
+
+const updateInlineHtmlBalance = (tagStack, rawTextTag, info) => {
+  if (rawTextTag) {
+    if (!info.isClosing || info.tagName !== rawTextTag) return rawTextTag
+    if (!tagStack.length || tagStack.pop() !== info.tagName) return null
+    return ''
+  }
+  if (info.isVoid || info.isSelfClosing) return ''
+  if (info.isClosing) {
+    return tagStack.length && tagStack.pop() === info.tagName ? '' : null
+  }
+  tagStack.push(info.tagName)
+  return INLINE_HTML_RAW_TEXT_TAGS.has(info.tagName) ? info.tagName : ''
 }
 
 const findHtmlTagEnd = (value, start) => {
@@ -347,15 +488,19 @@ const patchCoreRulerOrderGuard = (md) => {
   ensureCoreRuleOrder(md)
 }
 
-const updateRawHtmlTag = (rawTag, token) => {
+const getRawInlineHtmlTagInfo = (token) => {
   if (
     !token
     || token.type !== 'html_inline'
     || (token.meta && token.meta.__rendererInlineGenerated)
   ) {
-    return rawTag
+    return null
   }
-  const info = getInlineHtmlTagInfo(token.content || '')
+  return getInlineHtmlTagInfo(token.content || '')
+}
+
+const updateRawHtmlTag = (rawTag, token, knownInfo) => {
+  const info = knownInfo === undefined ? getRawInlineHtmlTagInfo(token) : knownInfo
   if (!info) return rawTag
   if (rawTag) {
     return info.isClosing && info.tagName === rawTag ? '' : rawTag
@@ -375,15 +520,55 @@ const ensureInlineHtmlContext = (tokens) => {
   if (!tokens || tokens.__inlineHtmlContextReady) return
   tokens.__inlineHtmlContextReady = true
   let rawTag = ''
+  let rubyOpenStack = null
+  let rubyPairs = null
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]
     if (!token) continue
     if (token.type === 'html_inline') {
-      rawTag = updateRawHtmlTag(rawTag, token)
+      const info = getRawInlineHtmlTagInfo(token)
+      const insideRawHtml = !!rawTag
+      rawTag = updateRawHtmlTag(rawTag, token, info)
+      if (
+        !insideRawHtml
+        && info
+        && info.tagName === 'ruby'
+        && !info.isClosing
+        && !info.isSelfClosing
+      ) {
+        if (!rubyOpenStack) rubyOpenStack = []
+        rubyOpenStack.push(i)
+      } else if (
+        !insideRawHtml
+        && info
+        && info.tagName === 'ruby'
+        && info.isClosing
+        && rubyOpenStack
+        && rubyOpenStack.length
+      ) {
+        const openIdx = rubyOpenStack.pop()
+        if (!rubyPairs) rubyPairs = []
+        rubyPairs.push(openIdx, i)
+      }
     } else if (token.type === 'text' && rawTag) {
       token.meta = token.meta || {}
       token.meta.__insideRawHtmlInline = true
     }
+  }
+  if (!rubyPairs) return
+
+  const depthDelta = new Int32Array(tokens.length + 1)
+  for (let i = 0; i < rubyPairs.length; i += 2) {
+    depthDelta[rubyPairs[i] + 1]++
+    depthDelta[rubyPairs[i + 1]]--
+  }
+  let rubyDepth = 0
+  for (let i = 0; i < tokens.length; i++) {
+    rubyDepth += depthDelta[i]
+    const token = tokens[i]
+    if (!rubyDepth || !token || token.type !== 'text') continue
+    token.meta = token.meta || {}
+    token.meta.__pairedRubyHtmlDepth = rubyDepth
   }
 }
 
@@ -435,75 +620,50 @@ const suppressInlineTokenOutput = (token, metaKey = '') => {
   }
 }
 
-const hideInlineTokensAfter = (tokens, startIdx, metaKey = '__starCommentDelete') => {
+const hideInlineTokensAfter = (tokens, startIdx) => {
   for (let i = startIdx; i < tokens.length; i++) {
-    suppressInlineTokenOutput(tokens[i], metaKey)
+    suppressInlineTokenOutput(tokens[i])
   }
 }
 
-const getBackslashCountBefore = (text, index, meta) => {
-  if (meta && meta.__backslashLookup) {
-    return meta.__backslashLookup(index)
-  }
-  return countBackslashesBefore(text, index)
-}
-
-const normalizeEscapeSentinels = (text, token) => {
+const normalizeEscapeSentinels = (text, token, starEnabled, percentEnabled) => {
   if (!text) return text
   if (token && token.meta && token.meta.__sentinelNormalized) return text
-  const hasSentinel = text.indexOf(ESCAPED_STAR_SENTINEL) !== -1
-    || text.indexOf(ACTIVE_STAR_SENTINEL) !== -1
-    || text.indexOf(ESCAPED_PERCENT_SENTINEL) !== -1
-    || text.indexOf(ACTIVE_PERCENT_SENTINEL) !== -1
+  const hasSentinel = (starEnabled && text.indexOf(ESCAPED_STAR_SENTINEL) !== -1)
+    || (percentEnabled && text.indexOf(ESCAPED_PERCENT_SENTINEL) !== -1)
   if (!hasSentinel) return text
 
   if (!token) return text
   const meta = token.meta || (token.meta = {})
   meta.__sentinelNormalized = true
-  let activeStars = null
   let escapedStars = null
-  let activePercents = null
   let escapedPercents = null
 
   let rebuilt = ''
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]
-    if (ch === ESCAPED_STAR_SENTINEL || ch === ACTIVE_STAR_SENTINEL) {
+    if (starEnabled && ch === ESCAPED_STAR_SENTINEL) {
       const next = text[i + 1]
       if (next === STAR_CHAR) {
         const idx = rebuilt.length
-        if (ch === ESCAPED_STAR_SENTINEL) {
-          if (!escapedStars) {
-            escapedStars = meta.__forceEscapedStars || (meta.__forceEscapedStars = [])
-          }
-          escapedStars.push(idx)
-        } else {
-          if (!activeStars) {
-            activeStars = meta.__forceActiveStars || (meta.__forceActiveStars = [])
-          }
-          activeStars.push(idx)
+        if (!escapedStars) {
+          escapedStars = meta.__forceEscapedStars || (meta.__forceEscapedStars = [])
         }
+        escapedStars.push(idx)
         continue
       }
       rebuilt += ch
       continue
     }
-    if (ch === ESCAPED_PERCENT_SENTINEL || ch === ACTIVE_PERCENT_SENTINEL) {
+    if (percentEnabled && ch === ESCAPED_PERCENT_SENTINEL) {
       const next = text[i + 1]
       const next2 = text[i + 2]
       if (next === PERCENT_CHAR && next2 === PERCENT_CHAR) {
         const idx = rebuilt.length
-        if (ch === ESCAPED_PERCENT_SENTINEL) {
-          if (!escapedPercents) {
-            escapedPercents = meta.__forceEscapedPercents || (meta.__forceEscapedPercents = [])
-          }
-          escapedPercents.push(idx)
-        } else {
-          if (!activePercents) {
-            activePercents = meta.__forceActivePercents || (meta.__forceActivePercents = [])
-          }
-          activePercents.push(idx)
+        if (!escapedPercents) {
+          escapedPercents = meta.__forceEscapedPercents || (meta.__forceEscapedPercents = [])
         }
+        escapedPercents.push(idx)
         continue
       }
       rebuilt += ch
@@ -517,19 +677,15 @@ const normalizeEscapeSentinels = (text, token) => {
 const isEscapedStar = (text, index, token) => {
   const meta = token && token.meta
   if (meta) {
-    const active = meta.__forceActiveStars
-    if (active && active.indexOf(index) !== -1) return false
     const escaped = meta.__forceEscapedStars
     if (escaped && escaped.indexOf(index) !== -1) return true
   }
-  return (getBackslashCountBefore(text, index, meta) & 1) === 1
+  return (countBackslashesBefore(text, index) & 1) === 1
 }
 
 const isEscapedPercent = (text, index, token) => {
   const meta = token && token.meta
   if (meta) {
-    const active = meta.__forceActivePercents
-    if (active && active.indexOf(index) !== -1) return false
     const escaped = meta.__forceEscapedPercents
     if (escaped && escaped.indexOf(index) !== -1) return true
   }
@@ -585,38 +741,58 @@ const collapseMarkerEscapes = (value, marker) => {
   return rebuilt
 }
 
-const applyEscapeMetaInlineRule = (state, silent) => {
-  if (!state) return false
-  const start = state.pos
-  const src = state.src
-  const max = state.posMax
-  if (start >= max || src.charCodeAt(start) !== 92) return false
+const createEscapeMetaInlineRule = (starEnabled, percentEnabled) => {
+  return (state, silent) => {
+    if (!state) return false
+    const start = state.pos
+    const src = state.src
+    const max = state.posMax
+    if (start >= max || src.charCodeAt(start) !== 92) return false
 
-  let pos = start
-  while (pos < max && src.charCodeAt(pos) === 92) pos++
-  const run = pos - start
-  const next = pos < max ? src.charCodeAt(pos) : -1
-  const isStar = next === STAR_CHAR_CODE
-  const isPercentPair = next === PERCENT_CHAR_CODE && pos + 1 < max && src.charCodeAt(pos + 1) === PERCENT_CHAR_CODE
-  if (!isStar && !isPercentPair) return false
-
-  const escaped = (run & 1) === 1
-  const keep = run >> 1
-  const keepStr = keep > 0 ? '\\'.repeat(keep) : ''
-
-  if (!silent) {
-    const token = state.push('text', '', 0)
-    if (isStar) {
-      const sentinel = escaped ? ESCAPED_STAR_SENTINEL : ACTIVE_STAR_SENTINEL
-      token.content = keepStr + sentinel + STAR_CHAR
-    } else {
-      const sentinel = escaped ? ESCAPED_PERCENT_SENTINEL : ACTIVE_PERCENT_SENTINEL
-      token.content = keepStr + sentinel + PERCENT_MARKER
+    let pos = start
+    while (pos < max && src.charCodeAt(pos) === 92) pos++
+    const run = pos - start
+    const next = pos < max ? src.charCodeAt(pos) : -1
+    const isStar = starEnabled && next === STAR_CHAR_CODE
+    const isPercentPair = percentEnabled
+      && next === PERCENT_CHAR_CODE
+      && pos + 1 < max
+      && src.charCodeAt(pos + 1) === PERCENT_CHAR_CODE
+    if (!isStar && !isPercentPair) return false
+    if (
+      state.md
+      && state.md.options
+      && state.md.options.html
+      && isInlinePreparseInsideRawHtml(state)
+    ) {
+      return false
     }
-  }
 
-  state.pos = isStar ? pos + 1 : pos + 2
-  return true
+    const escaped = (run & 1) === 1
+    const keep = run >> 1
+    const keepStr = keep > 0 ? '\\'.repeat(keep) : ''
+
+    if (!escaped) {
+      if (!silent) {
+        const token = state.push('text', '', 0)
+        token.content = keepStr
+      }
+      state.pos = pos
+      return true
+    }
+
+    if (!silent) {
+      const token = state.push('text', '', 0)
+      if (isStar) {
+        token.content = keepStr + ESCAPED_STAR_SENTINEL + STAR_CHAR
+      } else {
+        token.content = keepStr + ESCAPED_PERCENT_SENTINEL + PERCENT_MARKER
+      }
+    }
+
+    state.pos = isStar ? pos + 1 : pos + 2
+    return true
+  }
 }
 
 const isEscapedSourceMarker = (src, index, getEscapesBefore = null) => {
@@ -713,6 +889,7 @@ const createInlinePreparseRule = (runtime, preparseProfile) => {
   const starDeleteMode = !!preparseProfile.starDeleteMode
   const percentDeleteMode = !!preparseProfile.percentDeleteMode
   const percentClass = preparseProfile.percentClass || DEFAULT_PERCENT_CLASS
+  const processLiteralSegment = preparseProfile.processLiteralSegment
   const figureReferenceTag = runtime.figureReferenceTag
   const figureReferenceClass = runtime.figureReferenceClass
   const starInlineEnabled = runtime.starInlineEnabled
@@ -811,8 +988,6 @@ const createInlinePreparseRule = (runtime, preparseProfile) => {
         markerType = detectMarkerType(i)
         if (!markerType) continue
         if (silent) return false
-        const token = state.push('text', '', 0)
-        token.content = src.slice(start, i)
         candidateStart = i
         break
       }
@@ -827,6 +1002,10 @@ const createInlinePreparseRule = (runtime, preparseProfile) => {
         return true
       }
 
+      if (candidateStart > start) {
+        const prefix = state.push('text', '', 0)
+        prefix.content = src.slice(start, candidateStart)
+      }
       const opening = state.push('text', '', 0)
       opening.content = src.slice(match.start, match.contentStart)
       const open = state.push('figure_reference_open', figureReferenceTag, 1)
@@ -842,22 +1021,35 @@ const createInlinePreparseRule = (runtime, preparseProfile) => {
 
     const closePos = commentClosePos
     if (closePos === -1) return false
-    if (silent) {
-      state.pos = markerType === 1 ? closePos + 1 : closePos + 2
-      return true
-    }
-
     const end = markerType === 1 ? closePos + 1 : closePos + 2
     const rawSegment = src.slice(candidateStart, end)
     const deleteMode = markerType === 1 ? starDeleteMode : percentDeleteMode
+    const renderSegment = !deleteMode && !silent
+    const segmentSource = renderSegment
+      ? collapseMarkerEscapes(
+          rawSegment,
+          markerType === 1 ? STAR_CHAR : PERCENT_MARKER,
+        )
+      : rawSegment
+    const segment = processLiteralSegment
+      ? processLiteralSegment(segmentSource, state, renderSegment)
+      : (renderSegment ? fallbackEscapeHtml(segmentSource) : '')
+    if (segment === null) return false
+    if (silent) {
+      state.pos = end
+      return true
+    }
+
+    if (candidateStart > start) {
+      const prefix = state.push('text', '', 0)
+      prefix.content = src.slice(start, candidateStart)
+    }
     if (!deleteMode) {
-      const htmlEnabled = !!(state.md && state.md.options && state.md.options.html)
       const token = state.push('html_inline', '', 0)
-      const segment = htmlEnabled ? rawSegment : escapeTextContent(rawSegment)
       token.meta = token.meta || {}
       token.meta.__rendererInlineGenerated = true
       if (markerType === 1) {
-        token.content = '<span class="star-comment">' + segment + '</span>'
+        token.content = STAR_COMMENT_OPEN_TAG + segment + '</span>'
       } else {
         token.content = '<span class="' + percentClass + '">' + segment + '</span>'
       }
@@ -868,12 +1060,23 @@ const createInlinePreparseRule = (runtime, preparseProfile) => {
   }
 }
 
+const findFirstVisibleTokenIndex = (tokens, start = 0, end = tokens.length) => {
+  for (let i = start; i < end; i++) {
+    const token = tokens[i]
+    if (!token || token.hidden) continue
+    if (token.type === 'text' && token.content === '') continue
+    return i
+  }
+  return -1
+}
+
 const isStarCommentParagraph = (inlineTokens) => {
   if (!inlineTokens || !inlineTokens.length) return false
   if (inlineTokens.__starCommentParagraphCached !== undefined) {
     return inlineTokens.__starCommentParagraphCached
   }
-  const firstToken = inlineTokens[0]
+  const firstTokenIdx = findFirstVisibleTokenIndex(inlineTokens)
+  const firstToken = firstTokenIdx === -1 ? null : inlineTokens[firstTokenIdx]
   let result = false
   if (firstToken && firstToken.type === 'text' && firstToken.content) {
     result = firstToken.content.charCodeAt(0) === STAR_CHAR_CODE
@@ -888,7 +1091,8 @@ const isPercentCommentParagraph = (inlineTokens) => {
   if (inlineTokens.__percentCommentParagraphCached !== undefined) {
     return inlineTokens.__percentCommentParagraphCached
   }
-  const firstToken = inlineTokens[0]
+  const firstTokenIdx = findFirstVisibleTokenIndex(inlineTokens)
+  const firstToken = firstTokenIdx === -1 ? null : inlineTokens[firstTokenIdx]
   let result = false
   if (firstToken && firstToken.type === 'text' && firstToken.content && firstToken.content.length >= 2) {
     result = firstToken.content[0] === PERCENT_CHAR
@@ -898,9 +1102,6 @@ const isPercentCommentParagraph = (inlineTokens) => {
   inlineTokens.__percentCommentParagraphCached = result
   return result
 }
-
-const lineStartsWithStar = sharedLineStartsWithStar
-const lineStartsWithPercent = sharedLineStartsWithPercent
 
 const getCoreSourceFlags = (state) => {
   if (!state) {
@@ -917,48 +1118,6 @@ const getCoreSourceFlags = (state) => {
   }
   state.__rendererInlineSourceFlags = flags
   return flags
-}
-
-const getCommentLineCache = (state) => {
-  if (!state || !state.src) return null
-  const cache = state.__commentLineCache
-  const src = state.src
-  if (cache && cache.src === src) return cache
-  // markdown-it core normalize has already canonicalized line endings to LF.
-  const lines = src.split('\n')
-  const nextCache = {
-    src,
-    lines,
-    starFlags: new Array(lines.length),
-    percentFlags: new Array(lines.length),
-    trimmedLines: new Array(lines.length),
-  }
-  state.__commentLineCache = nextCache
-  return nextCache
-}
-
-const getCachedLineFlag = (flags, lines, idx, detector) => {
-  let flag = flags[idx]
-  if (flag !== undefined) return flag
-  flag = detector(lines[idx] || '')
-  flags[idx] = flag
-  return flag
-}
-
-const getCachedStarLineFlag = (cache, idx) => {
-  return getCachedLineFlag(cache.starFlags, cache.lines, idx, lineStartsWithStar)
-}
-
-const getCachedPercentLineFlag = (cache, idx) => {
-  return getCachedLineFlag(cache.percentFlags, cache.lines, idx, lineStartsWithPercent)
-}
-
-const getCachedTrimmedLine = (cache, idx) => {
-  let trimmed = cache.trimmedLines[idx]
-  if (trimmed !== undefined) return trimmed
-  trimmed = (cache.lines[idx] || '').trim()
-  cache.trimmedLines[idx] = trimmed
-  return trimmed
 }
 
 const createIgnoredLineRangeIndex = (ranges) => {
@@ -1022,51 +1181,6 @@ const getIgnoredCommentLines = (state) => {
   return ignoredLines
 }
 
-const hideTokenRange = (tokens, start, end) => {
-  if (!tokens || start < 0 || end < start) return
-  for (let i = start; i <= end && i < tokens.length; i++) {
-    tokens[i].hidden = true
-  }
-}
-
-const findListItemBounds = (tokens, inlineIdx) => {
-  if (!tokens || inlineIdx <= 0) return null
-
-  let openIdx = -1
-  let depth = 0
-  for (let i = inlineIdx - 1; i >= 0; i--) {
-    const token = tokens[i]
-    if (!token) continue
-    if (token.type === 'list_item_close') {
-      depth++
-      continue
-    }
-    if (token.type !== 'list_item_open') continue
-    if (depth === 0) {
-      openIdx = i
-      break
-    }
-    depth--
-  }
-  if (openIdx < 0) return null
-
-  depth = 0
-  for (let i = inlineIdx + 1; i < tokens.length; i++) {
-    const token = tokens[i]
-    if (token.type === 'list_item_open') {
-      depth++
-      continue
-    }
-    if (token.type === 'list_item_close') {
-      if (depth === 0) {
-        return [openIdx, i]
-      }
-      depth--
-    }
-  }
-  return null
-}
-
 const isIgnoredCommentLineToken = (token) => {
   if (!token || !token.block || !token.map) return false
   if (token.type === 'code_block' || token.type === 'fence') return true
@@ -1081,33 +1195,118 @@ const isLineBreakToken = (token) => {
   return type === 'softbreak' || type === 'hardbreak'
 }
 
-const findLastTextTokenIndex = (tokens, start, end, predicate = null) => {
+const countStringLineBreaks = (value) => {
+  if (typeof value !== 'string') return 0
+  let count = 0
+  let pos = value.indexOf('\n')
+  while (pos !== -1) {
+    count++
+    pos = value.indexOf('\n', pos + 1)
+  }
+  return count
+}
+
+const hasReliableInlineLineBoundaries = (sourceBreakCount, tokens) => {
+  if (!sourceBreakCount) return true
+  let tokenBreakCount = 0
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]
+    if (isLineBreakToken(token)) {
+      tokenBreakCount++
+    } else if (token) {
+      tokenBreakCount += countStringLineBreaks(token.content)
+    }
+    if (tokenBreakCount > sourceBreakCount) return false
+  }
+  return tokenBreakCount === sourceBreakCount
+}
+
+const findLastVisibleTokenIndex = (tokens, start, end) => {
   for (let i = end - 1; i >= start; i--) {
     const token = tokens[i]
-    if (!token || token.type !== 'text' || token.content === '') continue
-    if (predicate && !predicate(token, i)) continue
+    if (!token || token.hidden) continue
+    if (token.type === 'text' && token.content === '') continue
     return i
   }
   return -1
 }
 
-const findParagraphWrapBounds = (tokens) => {
+const findVisibleTokenBounds = (tokens) => {
   let start = -1
   let end = -1
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]
-    if (!token || token.hidden || token.type !== 'text' || token.content === '') continue
-    if (token.meta && token.meta.__insideRawHtmlInline) continue
+    if (!token || token.hidden) continue
+    if (token.type === 'text' && token.content === '') continue
     if (start === -1) start = i
     end = i
   }
   return [start, end]
 }
 
-const deleteCommentLine = (tokens, start, end, breakIdx) => {
+const isInlineStructureToken = (token) => {
+  if (!token || token.hidden) return false
+  if (token.nesting) return true
+  const info = getRawInlineHtmlTagInfo(token)
+  return !!(info && !info.isVoid && !info.isSelfClosing)
+}
+
+const isBalancedInlineWrapperRange = (tokens, start, end) => {
+  let tokenDepth = 0
+  let rawTagStack = null
+  let rawTextTag = ''
+  for (let i = start; i < end; i++) {
+    const token = tokens[i]
+    if (!token || token.hidden) continue
+    if (token.nesting) {
+      tokenDepth += token.nesting
+      if (tokenDepth < 0) return false
+      continue
+    }
+    const info = getRawInlineHtmlTagInfo(token)
+    if (!info) continue
+    if (!rawTagStack) rawTagStack = []
+    rawTextTag = updateInlineHtmlBalance(rawTagStack, rawTextTag, info)
+    if (rawTextTag === null) return false
+  }
+  return tokenDepth === 0 && (!rawTagStack || rawTagStack.length === 0)
+}
+
+const markInlineLeafWrappers = (tokens, start, end, metaKey) => {
+  for (let i = start; i < end; i++) {
+    const token = tokens[i]
+    if (
+      !token
+      || token.hidden
+      || isLineBreakToken(token)
+      || isInlineStructureToken(token)
+      || (token.meta && token.meta.__insideRawHtmlInline)
+      || (token.type === 'text' && token.content === '')
+    ) {
+      continue
+    }
+    token.meta = token.meta || {}
+    token.meta[metaKey] = true
+  }
+}
+
+const getBalancedVisibleInlineRange = (tokens) => {
+  const bounds = findVisibleTokenBounds(tokens)
+  const start = bounds[0]
+  const end = bounds[1]
+  return {
+    start,
+    end,
+    balanced: start === -1 || isBalancedInlineWrapperRange(tokens, start, end + 1),
+  }
+}
+
+const deleteCommentLine = (tokens, start, end, breakIdx, preserveStructure) => {
   tokens.__commentLineDeleteApplied = true
   for (let i = start; i < end; i++) {
-    suppressInlineTokenOutput(tokens[i])
+    if (!preserveStructure || !isInlineStructureToken(tokens[i])) {
+      suppressInlineTokenOutput(tokens[i])
+    }
   }
   const beforeIdx = start - 1
   if (beforeIdx >= 0 && isLineBreakToken(tokens[beforeIdx])) {
@@ -1117,10 +1316,48 @@ const deleteCommentLine = (tokens, start, end, breakIdx) => {
   }
 }
 
+const applyCommentLineAction = (
+  tokens,
+  start,
+  end,
+  breakIdx,
+  firstTokenIdx,
+  deleteMode,
+  startMetaKey,
+  endMetaKey,
+  leafMetaKey,
+) => {
+  const endTokenIdx = findLastVisibleTokenIndex(tokens, start, end)
+  if (endTokenIdx === -1) return
+  const wrapperBalanced = isBalancedInlineWrapperRange(tokens, firstTokenIdx, endTokenIdx + 1)
+
+  if (deleteMode) {
+    deleteCommentLine(tokens, start, end, breakIdx, !wrapperBalanced)
+    return
+  }
+  if (!wrapperBalanced) {
+    markInlineLeafWrappers(tokens, firstTokenIdx, endTokenIdx + 1, leafMetaKey)
+    return
+  }
+
+  const firstToken = tokens[firstTokenIdx]
+  firstToken.meta = firstToken.meta || {}
+  firstToken.meta[startMetaKey] = true
+  const endToken = tokens[endTokenIdx]
+  endToken.meta = endToken.meta || {}
+  endToken.meta[endMetaKey] = true
+}
+
 const annotateStarLine = (tokens, start, end, breakIdx, deleteMode) => {
   if (start >= end) return
-  const firstToken = tokens[start]
-  if (!firstToken || firstToken.type !== 'text') return
+  const firstTokenIdx = findFirstVisibleTokenIndex(tokens, start, end)
+  if (firstTokenIdx === -1) return
+  const firstToken = tokens[firstTokenIdx]
+  if (
+    !firstToken
+    || firstToken.type !== 'text'
+    || (firstToken.meta && firstToken.meta.__insideRawHtmlInline)
+  ) return
   let cursor = 0
   while (cursor < firstToken.content.length && (firstToken.content[cursor] === ' ' || firstToken.content[cursor] === '\t')) {
     cursor++
@@ -1128,40 +1365,30 @@ const annotateStarLine = (tokens, start, end, breakIdx, deleteMode) => {
   if (cursor >= firstToken.content.length) return
   if (firstToken.content[cursor] !== STAR_CHAR) return
   if (isEscapedStar(firstToken.content, cursor, firstToken)) return
-
-  const endTextIdx = findLastTextTokenIndex(tokens, start, end, (token) => !(token.meta && token.meta.__insideRawHtmlInline))
-  if (endTextIdx === -1) return
-
-  firstToken.meta = firstToken.meta || {}
-  firstToken.meta.__starLineGlobalStart = true
-  for (let i = start; i < end; i++) {
-    const token = tokens[i]
-    if (!token) continue
-    token.meta = token.meta || {}
-    token.meta.__starLineGlobal = true
-  }
-  const endToken = tokens[endTextIdx]
-  endToken.meta = endToken.meta || {}
-  endToken.meta.__starLineGlobalEnd = true
-
-  if (deleteMode) {
-    deleteCommentLine(tokens, start, end, breakIdx)
-  }
+  applyCommentLineAction(
+    tokens,
+    start,
+    end,
+    breakIdx,
+    firstTokenIdx,
+    deleteMode,
+    '__starLineGlobalStart',
+    '__starLineGlobalEnd',
+    '__starLineGlobalLeaf',
+  )
 }
 
 const annotatePercentLine = (tokens, start, end, breakIdx, deleteMode) => {
   if (start >= end) return
-  const firstToken = tokens[start]
-  if (!firstToken || firstToken.type !== 'text') return
-  let firstContent = firstToken.content
-  if (typeof firstContent !== 'string') {
-    firstContent = firstContent == null ? '' : String(firstContent)
-  }
-  const normalized = normalizeEscapeSentinels(firstContent, firstToken)
-  if (normalized !== firstContent) {
-    firstToken.content = normalized
-    firstContent = normalized
-  }
+  const firstTokenIdx = findFirstVisibleTokenIndex(tokens, start, end)
+  if (firstTokenIdx === -1) return
+  const firstToken = tokens[firstTokenIdx]
+  if (
+    !firstToken
+    || firstToken.type !== 'text'
+    || (firstToken.meta && firstToken.meta.__insideRawHtmlInline)
+  ) return
+  const firstContent = firstToken.content
   let cursor = 0
   while (cursor < firstContent.length && (firstContent[cursor] === ' ' || firstContent[cursor] === '\t')) {
     cursor++
@@ -1169,28 +1396,27 @@ const annotatePercentLine = (tokens, start, end, breakIdx, deleteMode) => {
   if (cursor >= firstContent.length - 1) return
   if (firstContent[cursor] !== PERCENT_CHAR || firstContent[cursor + 1] !== PERCENT_CHAR) return
   if (isEscapedPercent(firstContent, cursor, firstToken)) return
-
-  const endTextIdx = findLastTextTokenIndex(tokens, start, end, (token) => !(token.meta && token.meta.__insideRawHtmlInline))
-  if (endTextIdx === -1) return
-
-  firstToken.meta = firstToken.meta || {}
-  firstToken.meta.__percentLineGlobalStart = true
-  for (let i = start; i < end; i++) {
-    const token = tokens[i]
-    if (!token) continue
-    token.meta = token.meta || {}
-    token.meta.__percentLineGlobal = true
-  }
-  const endToken = tokens[endTextIdx]
-  endToken.meta = endToken.meta || {}
-  endToken.meta.__percentLineGlobalEnd = true
-
-  if (deleteMode) {
-    deleteCommentLine(tokens, start, end, breakIdx)
-  }
+  applyCommentLineAction(
+    tokens,
+    start,
+    end,
+    breakIdx,
+    firstTokenIdx,
+    deleteMode,
+    '__percentLineGlobalStart',
+    '__percentLineGlobalEnd',
+    '__percentLineGlobalLeaf',
+  )
 }
 
-const markCommentLinesGlobal = (tokens, markStar, starDeleteMode, markPercent, percentDeleteMode) => {
+const markCommentLinesGlobal = (
+  tokens,
+  markStar,
+  starDeleteMode,
+  markPercent,
+  percentDeleteMode,
+  hasSourceLineBreaks,
+) => {
   if (markStar && tokens.__starCommentLineGlobalProcessed) markStar = false
   if (markPercent && tokens.__percentCommentLineGlobalProcessed) markPercent = false
   if (!markStar && !markPercent) return
@@ -1208,11 +1434,18 @@ const markCommentLinesGlobal = (tokens, markStar, starDeleteMode, markPercent, p
   let lineStart = 0
   while (lineStart < tokens.length) {
     let lineEnd = lineStart
+    let opaqueLineBreakCount = 0
     while (lineEnd < tokens.length && !isLineBreakToken(tokens[lineEnd])) {
+      const content = tokens[lineEnd] && tokens[lineEnd].content
+      if (hasSourceLineBreaks) {
+        opaqueLineBreakCount += countStringLineBreaks(content)
+      }
       lineEnd++
     }
+    // Raw inline tags/comments may carry source newlines inside one token.
+    // Their individual editor lines cannot be wrapped or deleted safely.
     const shouldSkip = trackLines && ignoredLines.has(absoluteLine)
-    if (!shouldSkip) {
+    if (!shouldSkip && opaqueLineBreakCount === 0) {
       const breakIdx = lineEnd < tokens.length ? lineEnd : -1
       if (markStar) {
         annotateStarLine(tokens, lineStart, lineEnd, breakIdx, starDeleteMode)
@@ -1223,173 +1456,90 @@ const markCommentLinesGlobal = (tokens, markStar, starDeleteMode, markPercent, p
     }
     lineStart = lineEnd < tokens.length ? lineEnd + 1 : tokens.length
     if (absoluteLine !== null) {
-      absoluteLine++
+      absoluteLine += opaqueLineBreakCount + 1
     }
   }
 }
 
-const ensureCommentLineCore = (md, config) => {
-  const {
-    ruleId,
-    marker,
-    getLineFlag,
-    ignoredLinesKey,
-    baseLineKey,
-    metaKey,
-  } = config
-
-  safeCoreRule(md, ruleId, (state) => {
-    if (!state.tokens || !state.tokens.length || !state.src) return
-    const sourceFlags = getCoreSourceFlags(state)
-    if (marker === STAR_CHAR) {
-      if (!sourceFlags.hasStar) return
-    } else if (!sourceFlags.hasPercent) {
+const ensureCommentLineCores = (md, markStar, markPercent) => {
+  const prepareCommentLines = (state) => {
+    if (state[COMMENT_LINE_CORE_READY]) return
+    if (!state.tokens || !state.tokens.length || !state.src) {
+      state[COMMENT_LINE_CORE_READY] = true
       return
     }
-    let cache = null
+    const sourceFlags = getCoreSourceFlags(state)
+    const scanStar = markStar && sourceFlags.hasStar
+    const scanPercent = markPercent && sourceFlags.hasPercent
+    if (!scanStar && !scanPercent) {
+      state[COMMENT_LINE_CORE_READY] = true
+      return
+    }
+
     let ignoredLines = null
+    let ignoredLinesReady = false
     for (let i = 0; i < state.tokens.length; i++) {
       const token = state.tokens[i]
       if (token.type !== 'inline' || !token.children || !token.children.length || !token.map) continue
 
       // Source-level marker flags also see fenced/code/math content. Delay the
-      // line split and ignored-range index until a convertible text child is
-      // present in an inline block.
+      // ignored-range index until a convertible inline block is present.
       const inlineContent = typeof token.content === 'string' ? token.content : ''
-      let hasTextMarker = inlineContent.indexOf(marker) !== -1
-      if (!hasTextMarker && !inlineContent) {
+      let hasStarMarker = scanStar && inlineContent.indexOf(STAR_CHAR) !== -1
+      let hasPercentMarker = scanPercent && inlineContent.indexOf(PERCENT_MARKER) !== -1
+      if ((scanStar && !hasStarMarker) || (scanPercent && !hasPercentMarker)) {
         for (let j = 0; j < token.children.length; j++) {
           const child = token.children[j]
-          if (child && child.type === 'text' && typeof child.content === 'string' && child.content.indexOf(marker) !== -1) {
-            hasTextMarker = true
-            break
-          }
+          if (!child || child.type !== 'text' || typeof child.content !== 'string') continue
+          if (!hasStarMarker && scanStar && child.content.indexOf(STAR_CHAR) !== -1) hasStarMarker = true
+          if (!hasPercentMarker && scanPercent && child.content.indexOf(PERCENT_MARKER) !== -1) hasPercentMarker = true
+          if ((!scanStar || hasStarMarker) && (!scanPercent || hasPercentMarker)) break
         }
       }
-      if (!hasTextMarker) continue
-      if (!cache) {
-        cache = getCommentLineCache(state)
+      if (!hasStarMarker && !hasPercentMarker) continue
+      if (!ignoredLinesReady) {
         ignoredLines = getIgnoredCommentLines(state)
+        ignoredLinesReady = true
       }
-      token.children[ignoredLinesKey] = ignoredLines
-      token.children[baseLineKey] = token.map[0]
-      const blockEnd = token.map[1]
-      let lineIdx = token.map[0]
-      while (lineIdx < blockEnd) {
-        if (!ignoredLines || !ignoredLines.has(lineIdx)) {
-          if (getLineFlag(cache, lineIdx)) {
-            let markLine = true
-            let lookahead = lineIdx + 1
-            while (lookahead < blockEnd) {
-              if (ignoredLines && ignoredLines.has(lookahead)) {
-                lookahead++
-                continue
-              }
-              const trimmed = getCachedTrimmedLine(cache, lookahead)
-              if (trimmed === '') {
-                lookahead++
-                continue
-              }
-              if (!getLineFlag(cache, lookahead)) {
-                markLine = false
-                break
-              }
-              lookahead++
-            }
-            if (markLine) {
-              token.meta = token.meta || {}
-              token.meta[metaKey] = true
-            }
-            break
-          }
-          const trimmedLine = getCachedTrimmedLine(cache, lineIdx)
-          if (trimmedLine !== '') {
-            break
-          }
-        }
-        lineIdx++
+      if (hasStarMarker) {
+        token.children.__starCommentLineIgnoredLines = ignoredLines
+        token.children.__starCommentLineBaseLine = token.map[0]
+      }
+      if (hasPercentMarker) {
+        token.children.__percentCommentLineIgnoredLines = ignoredLines
+        token.children.__percentCommentLineBaseLine = token.map[0]
       }
     }
-  })
-}
+    state[COMMENT_LINE_CORE_READY] = true
+  }
 
-const ensureStarCommentLineCore = (md) => {
-  ensureCommentLineCore(md, {
-    ruleId: 'star_comment_line_marker',
-    marker: STAR_CHAR,
-    getLineFlag: getCachedStarLineFlag,
-    ignoredLinesKey: '__starCommentLineIgnoredLines',
-    baseLineKey: '__starCommentLineBaseLine',
-    metaKey: STAR_COMMENT_LINE_META_KEY,
-  })
-}
-
-const ensurePercentCommentLineCore = (md) => {
-  ensureCommentLineCore(md, {
-    ruleId: 'percent_comment_line_marker',
-    marker: PERCENT_MARKER,
-    getLineFlag: getCachedPercentLineFlag,
-    ignoredLinesKey: '__percentCommentLineIgnoredLines',
-    baseLineKey: '__percentCommentLineBaseLine',
-    metaKey: PERCENT_COMMENT_LINE_META_KEY,
-  })
-}
-
-const ensureCommentParagraphDeleteCore = (md, config) => {
-  const { ruleId, sourceFlagKey, isCommentParagraph, deleteMetaKey } = config
-  safeCoreRule(md, ruleId, (state) => {
-    const tokens = state.tokens
-    if (!tokens || !tokens.length) return
-    const sourceFlags = getCoreSourceFlags(state)
-    if (!sourceFlags[sourceFlagKey]) return
-    for (let i = 0; i < tokens.length; i++) {
-      const token = tokens[i]
-      if (token.hidden || token.type !== 'inline' || !token.children || !token.children.length) {
-        continue
-      }
-      if (!isCommentParagraph(token.children)) continue
-      token.children[deleteMetaKey] = true
-      const bounds = findListItemBounds(tokens, i)
-      if (bounds) {
-        hideTokenRange(tokens, bounds[0], bounds[1])
-        i = bounds[1]
-      }
-    }
-  })
-}
-
-const ensureStarCommentParagraphDeleteCore = (md) => {
-  ensureCommentParagraphDeleteCore(md, {
-    ruleId: 'star_comment_paragraph_delete',
-    sourceFlagKey: 'hasStar',
-    isCommentParagraph: isStarCommentParagraph,
-    deleteMetaKey: '__starCommentParagraphDelete',
-  })
-}
-
-const ensurePercentCommentParagraphDeleteCore = (md) => {
-  ensureCommentParagraphDeleteCore(md, {
-    ruleId: 'percent_comment_paragraph_delete',
-    sourceFlagKey: 'hasPercent',
-    isCommentParagraph: isPercentCommentParagraph,
-    deleteMetaKey: '__percentCommentParagraphDelete',
-  })
+  if (markStar) safeCoreRule(md, 'star_comment_line_marker', prepareCommentLines)
+  if (markPercent) safeCoreRule(md, 'percent_comment_line_marker', prepareCommentLines)
 }
 
 const shouldHideParagraphWrapper = (inlineToken) => {
   if (!inlineToken || inlineToken.type !== 'inline') return false
-  if (inlineToken.meta && (inlineToken.meta[STAR_COMMENT_LINE_META_KEY] || inlineToken.meta[PERCENT_COMMENT_LINE_META_KEY])) return true
   const children = inlineToken.children
   if (!children) return false
-  if (children.__starCommentParagraphDelete || children.__percentCommentParagraphDelete) return true
   if (!children.__commentLineDeleteApplied) return false
   for (let i = 0; i < children.length; i++) {
     const child = children[i]
-    if (!child || child.hidden) continue
+    if (!child || child.hidden || isInlineStructureToken(child)) continue
     if (child.type === 'text' && child.content === '') continue
     return false
   }
-  return true
+  // If raw HTML opens here and closes outside this paragraph, suppressing its
+  // remaining structural token would orphan the external close side. Keep the
+  // empty paragraph structure in that malformed/cross-paragraph case.
+  return getBalancedVisibleInlineRange(children).balanced
+}
+
+const shouldDeleteParagraphTokens = (inlineToken) => {
+  if (!inlineToken || inlineToken.type !== 'inline' || !inlineToken.children) return false
+  return !!(
+    inlineToken.children.__starCommentParagraphDelete
+    || inlineToken.children.__percentCommentParagraphDelete
+  )
 }
 
 const findParagraphCloseIndex = (tokens, openIdx) => {
@@ -1436,37 +1586,139 @@ const applyParagraphCommentClasses = (starParagraphClass, percentParagraphClass,
   }
 }
 
+const createGeneratedInlineHtmlToken = (state, content, sourceToken) => {
+  const token = new state.Token('html_inline', '', 0)
+  token.content = content
+  token.level = sourceToken && typeof sourceToken.level === 'number' ? sourceToken.level : 0
+  token.map = sourceToken && sourceToken.map ? sourceToken.map : null
+  token.meta = { __rendererInlineGenerated: true }
+  return token
+}
+
+const insertCommentWrapperTokens = (
+  state,
+  tokens,
+  wrapStarParagraph,
+  wrapPercentParagraph,
+  percentClass,
+) => {
+  let paragraphStart = -1
+  let paragraphEnd = -1
+  if (wrapStarParagraph || wrapPercentParagraph) {
+    const range = getBalancedVisibleInlineRange(tokens)
+    paragraphStart = range.start
+    paragraphEnd = range.end
+    if (!range.balanced && paragraphStart !== -1) {
+      if (wrapStarParagraph) {
+        markInlineLeafWrappers(tokens, paragraphStart, paragraphEnd + 1, '__starParagraphLeaf')
+      }
+      if (wrapPercentParagraph) {
+        markInlineLeafWrappers(tokens, paragraphStart, paragraphEnd + 1, '__percentParagraphLeaf')
+      }
+      paragraphStart = -1
+      paragraphEnd = -1
+      wrapStarParagraph = false
+      wrapPercentParagraph = false
+    }
+  }
+
+  let rebuilt = null
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]
+    const meta = token && token.meta
+    let opening = ''
+    let closing = ''
+
+    if (i === paragraphStart) {
+      if (wrapStarParagraph) opening += STAR_COMMENT_OPEN_TAG
+      if (wrapPercentParagraph) opening += '<span class="' + percentClass + '">'
+    }
+    if (meta) {
+      if (meta.__starParagraphLeaf) opening += STAR_COMMENT_OPEN_TAG
+      if (meta.__percentParagraphLeaf) opening += '<span class="' + percentClass + '">'
+      if (meta.__starLineGlobalStart) opening += STAR_COMMENT_OPEN_TAG
+      if (meta.__percentLineGlobalStart) opening += '<span class="' + percentClass + '">'
+      if (meta.__starLineGlobalLeaf) opening += STAR_COMMENT_OPEN_TAG
+      if (meta.__percentLineGlobalLeaf) opening += '<span class="' + percentClass + '">'
+      if (meta.__percentLineGlobalLeaf) closing += '</span>'
+      if (meta.__starLineGlobalLeaf) closing += '</span>'
+      if (meta.__percentLineGlobalEnd) closing += '</span>'
+      if (meta.__starLineGlobalEnd) closing += '</span>'
+      if (meta.__percentParagraphLeaf) closing += '</span>'
+      if (meta.__starParagraphLeaf) closing += '</span>'
+    }
+    if (i === paragraphEnd) {
+      if (wrapPercentParagraph) closing += '</span>'
+      if (wrapStarParagraph) closing += '</span>'
+    }
+
+    if (opening && !rebuilt) rebuilt = tokens.slice(0, i)
+    if (rebuilt) {
+      if (opening) rebuilt.push(createGeneratedInlineHtmlToken(state, opening, token))
+      rebuilt.push(token)
+    }
+    if (closing) {
+      if (!rebuilt) rebuilt = tokens.slice(0, i + 1)
+      rebuilt.push(createGeneratedInlineHtmlToken(state, closing, token))
+    }
+  }
+
+  if (!rebuilt) return
+  for (let i = 0; i < rebuilt.length; i++) tokens[i] = rebuilt[i]
+  tokens.length = rebuilt.length
+}
+
 const ensureParagraphWrapperCore = (md, starParagraphClass, percentParagraphClass) => {
   const needsClass = !!(starParagraphClass || percentParagraphClass)
   safeCoreRule(md, 'paragraph_wrapper_adjust', (state) => {
     const tokens = state.tokens
     if (!tokens || !tokens.length) return
-    const sourceFlags = getCoreSourceFlags(state)
-    if (!sourceFlags.hasStar && !sourceFlags.hasPercent) {
-      return
-    }
+    if (!state[PARAGRAPH_WRAPPER_ADJUST_NEEDED]) return
 
+    let writeIdx = 0
+    let compacting = false
     for (let i = 0; i < tokens.length; i++) {
       const token = tokens[i]
-      if (!token || token.type !== 'paragraph_open') continue
-      const inlineToken = tokens[i + 1]
-      if (!inlineToken || inlineToken.type !== 'inline') continue
+      if (token && token.type === 'paragraph_open') {
+        const inlineToken = tokens[i + 1]
+        if (inlineToken && inlineToken.type === 'inline') {
+          let closeIdx = -1
+          if (shouldDeleteParagraphTokens(inlineToken)) {
+            closeIdx = findParagraphCloseIndex(tokens, i)
+            if (closeIdx === -1) {
+              // A malformed third-party stream cannot be compacted safely.
+              // Suppress its inline output but leave block structure intact.
+              hideInlineTokensAfter(inlineToken.children, 0)
+            }
+          }
+          if (closeIdx !== -1) {
+            // Remove the balanced paragraph range in one stable compaction.
+            // This preserves the state.tokens array object and avoids both a
+            // renderer-only blank line and repeated splice tail shifts.
+            i = closeIdx
+            compacting = true
+            continue
+          }
 
-      if (shouldHideParagraphWrapper(inlineToken)) {
-        // Keep block nesting intact; markdown-it uses a hidden closing token
-        // to decide whether the following block needs a separating newline.
-        token.hidden = true
-        const closeIdx = findParagraphCloseIndex(tokens, i)
-        if (closeIdx !== -1) {
-          tokens[closeIdx].hidden = true
+          if (shouldHideParagraphWrapper(inlineToken)) {
+            // Keep block nesting intact for line deletion; markdown-it uses a
+            // hidden close when deciding whether the next block needs a newline.
+            hideInlineTokensAfter(inlineToken.children, 0)
+            token.hidden = true
+            if (closeIdx === -1) closeIdx = findParagraphCloseIndex(tokens, i)
+            if (closeIdx !== -1) {
+              tokens[closeIdx].hidden = true
+            }
+          } else if (needsClass) {
+            applyParagraphCommentClasses(starParagraphClass, percentParagraphClass, token, inlineToken.children)
+          }
         }
-        continue
       }
 
-      if (needsClass) {
-        applyParagraphCommentClasses(starParagraphClass, percentParagraphClass, token, inlineToken.children)
-      }
+      if (compacting) tokens[writeIdx] = token
+      writeIdx++
     }
+    if (compacting) tokens.length = writeIdx
   })
 }
 
@@ -1549,19 +1801,97 @@ const escapeInlineHtml = (value, flags) => {
   return rebuilt
 }
 
-const convertRubyKnown = (cont, hasRubyWrapper) => {
-  RUBY_REGEXP.lastIndex = 0
-  let replaced = false
-  const converted = cont.replace(RUBY_REGEXP, (match, wrappedBase, wrappedReading, plainBase, plainReading) => {
-    const base = wrappedBase || plainBase
-    const reading = wrappedReading || plainReading
-    if (!base || !reading) return match
-    replaced = true
-    const rubyCont = base + '<rp>《</rp><rt>' + reading + '</rt><rp>》</rp>'
-    return hasRubyWrapper ? rubyCont : '<ruby>' + rubyCont + '</ruby>'
-  })
+const createRubyMarkup = (base, reading, includeWrapper) => {
+  const rubyCont = base + '<rp>《</rp><rt>' + reading + '</rt><rp>》</rp>'
+  return includeWrapper ? '<ruby>' + rubyCont + '</ruby>' : rubyCont
+}
 
-  return replaced ? converted : cont
+const replaceRubyMatch = (match, wrappedBase, wrappedReading, plainBase, plainReading) => {
+  const base = wrappedBase || plainBase
+  const reading = wrappedReading || plainReading
+  return base && reading ? createRubyMarkup(base, reading, true) : match
+}
+
+const replaceRubyMatches = (value) => {
+  RUBY_REGEXP.lastIndex = 0
+  return value.replace(RUBY_REGEXP, replaceRubyMatch)
+}
+
+const convertRubyKnown = (cont, hasRubyWrapper) => {
+  if (hasRubyWrapper) {
+    const open = cont.indexOf('《')
+    if (
+      open > 0
+      && cont.charCodeAt(cont.length - 1) === 0x300B
+      && cont.indexOf('《', open + 1) === -1
+      && cont.indexOf('》', open + 1) === cont.length - 1
+    ) {
+      const base = cont.slice(0, open)
+      const reading = cont.slice(open + 1, -1)
+      if (isValidExplicitRubyField(base) && isValidExplicitRubyField(reading)) {
+        return createRubyMarkup(base, reading, false)
+      }
+    }
+    // A paired explicit wrapper owns its whole contents. If its shorthand is
+    // malformed, leave it untouched instead of converting a strict suffix.
+    return cont
+  }
+
+  if (cont.indexOf('<') === -1) return replaceRubyMatches(cont)
+  const lower = cont.toLowerCase()
+  const firstOpen = lower.indexOf('<ruby>')
+  if (firstOpen === -1) return replaceRubyMatches(cont)
+  const { openPositions, matchingCloses } = collectRubyWrapperPairsInLowerText(
+    lower,
+    firstOpen,
+    cont.length,
+  )
+
+  // Protect every complete explicit wrapper from bare-suffix conversion. A
+  // valid wrapper is converted as a unit; a malformed one passes through.
+  let rebuilt = ''
+  let cursor = 0
+  let mutated = false
+  for (let i = 0; i < openPositions.length; i++) {
+    const openPos = openPositions[i]
+    if (openPos < cursor) continue
+    const prefix = cont.slice(cursor, openPos)
+    const convertedPrefix = replaceRubyMatches(prefix)
+    rebuilt += convertedPrefix
+    if (convertedPrefix !== prefix) mutated = true
+
+    const closePos = matchingCloses.get(openPos)
+    if (closePos === undefined) {
+      // An unclosed opener is ordinary surrounding text. Preserve it in the
+      // next prefix so a later complete wrapper can still own its range.
+      cursor = openPos
+      continue
+    }
+
+    const wrapperEnd = closePos + 7
+    const wrapper = cont.slice(openPos, wrapperEnd)
+    RUBY_REGEXP.lastIndex = 0
+    const match = RUBY_REGEXP.exec(wrapper)
+    if (
+      match
+      && match.index === 0
+      && match[0].length === wrapper.length
+    ) {
+      rebuilt += createRubyMarkup(match[1], match[2], true)
+      mutated = true
+    } else {
+      rebuilt += wrapper
+    }
+    cursor = wrapperEnd
+  }
+  if (cursor < cont.length) {
+    const suffix = cont.slice(cursor)
+    const convertedSuffix = replaceRubyMatches(suffix)
+    rebuilt += convertedSuffix
+    if (convertedSuffix !== suffix) mutated = true
+  }
+
+  return mutated ? rebuilt : cont
 }
 
 const convertPercentCommentInlineSegment = (segment, deleteMode, percentClass, token) => {
@@ -1569,15 +1899,12 @@ const convertPercentCommentInlineSegment = (segment, deleteMode, percentClass, t
   const openTag = deleteMode ? '' : '<span class="' + percentClass + '">'
   const closeTag = '</span>'
   const meta = token && token.meta
-  const forcedActive = meta && meta.__forceActivePercents
   const forcedEscaped = meta && meta.__forceEscapedPercents
-  const forcedActiveLen = forcedActive ? forcedActive.length : 0
   const forcedEscapedLen = forcedEscaped ? forcedEscaped.length : 0
-  let forcedActiveIdx = 0
   let forcedEscapedIdx = 0
   const hasBackslash = segment.indexOf('\\') !== -1
 
-  if (!forcedActiveLen && !forcedEscapedLen && !hasBackslash) {
+  if (!forcedEscapedLen && !hasBackslash) {
     let rebuilt = ''
     let cursor = 0
     let openIdx = -1
@@ -1612,16 +1939,7 @@ const convertPercentCommentInlineSegment = (segment, deleteMode, percentClass, t
 
   let getEscapesBefore = null
   if (hasBackslash) {
-    if (meta && meta.__backslashLookup && token && token.content === segment) {
-      getEscapesBefore = meta.__backslashLookup
-    } else {
-      getEscapesBefore = createBackslashLookup(segment)
-    }
-  }
-  const isForcedActive = (idx) => {
-    if (!forcedActiveLen) return false
-    while (forcedActiveIdx < forcedActiveLen && forcedActive[forcedActiveIdx] < idx) forcedActiveIdx++
-    return forcedActiveIdx < forcedActiveLen && forcedActive[forcedActiveIdx] === idx
+    getEscapesBefore = createBackslashLookup(segment)
   }
   const isForcedEscaped = (idx) => {
     if (!forcedEscapedLen) return false
@@ -1629,7 +1947,6 @@ const convertPercentCommentInlineSegment = (segment, deleteMode, percentClass, t
     return forcedEscapedIdx < forcedEscapedLen && forcedEscaped[forcedEscapedIdx] === idx
   }
   const isEscaped = (idx) => {
-    if (isForcedActive(idx)) return false
     if (isForcedEscaped(idx)) return true
     if (!getEscapesBefore) return false
     return (getEscapesBefore(idx) & 1) === 1
@@ -1664,7 +1981,7 @@ const convertPercentCommentInlineSegment = (segment, deleteMode, percentClass, t
   if (cursor < segment.length) {
     rebuilt += segment.slice(cursor)
   }
-  if (!forcedActiveLen && !forcedEscapedLen) {
+  if (!forcedEscapedLen) {
     return collapseMarkerEscapes(rebuilt, PERCENT_MARKER)
   }
   return rebuilt
@@ -1672,19 +1989,16 @@ const convertPercentCommentInlineSegment = (segment, deleteMode, percentClass, t
 
 const convertStarCommentInlineSegment = (segment, deleteMode, token) => {
   if (!segment || segment.indexOf(STAR_CHAR) === -1) return segment
-  const openTag = deleteMode ? '' : '<span class="star-comment">'
+  const openTag = deleteMode ? '' : STAR_COMMENT_OPEN_TAG
   const closeTag = '</span>'
   const meta = token && token.meta
-  const forcedActive = meta && meta.__forceActiveStars
   const forcedEscaped = meta && meta.__forceEscapedStars
-  const forcedActiveLen = forcedActive ? forcedActive.length : 0
   const forcedEscapedLen = forcedEscaped ? forcedEscaped.length : 0
-  let forcedActiveIdx = 0
   let forcedEscapedIdx = 0
 
   const hasBackslash = segment.indexOf('\\') !== -1
 
-  if (!forcedActiveLen && !forcedEscapedLen && !hasBackslash) {
+  if (!forcedEscapedLen && !hasBackslash) {
     let rebuilt = ''
     let cursor = 0
     let openIdx = -1
@@ -1719,25 +2033,15 @@ const convertStarCommentInlineSegment = (segment, deleteMode, token) => {
 
   let getEscapesBefore = null
   if (hasBackslash) {
-    if (meta && meta.__backslashLookup && token && token.content === segment) {
-      getEscapesBefore = meta.__backslashLookup
-    } else {
-      getEscapesBefore = createBackslashLookup(segment)
-    }
+    getEscapesBefore = createBackslashLookup(segment)
   }
 
-  const isForcedActive = (idx) => {
-    if (!forcedActiveLen) return false
-    while (forcedActiveIdx < forcedActiveLen && forcedActive[forcedActiveIdx] < idx) forcedActiveIdx++
-    return forcedActiveIdx < forcedActiveLen && forcedActive[forcedActiveIdx] === idx
-  }
   const isForcedEscaped = (idx) => {
     if (!forcedEscapedLen) return false
     while (forcedEscapedIdx < forcedEscapedLen && forcedEscaped[forcedEscapedIdx] < idx) forcedEscapedIdx++
     return forcedEscapedIdx < forcedEscapedLen && forcedEscaped[forcedEscapedIdx] === idx
   }
   const isEscaped = (idx) => {
-    if (isForcedActive(idx)) return false
     if (isForcedEscaped(idx)) return true
     if (!getEscapesBefore) return false
     return (getEscapesBefore(idx) & 1) === 1
@@ -1769,13 +2073,11 @@ const convertStarCommentInlineSegment = (segment, deleteMode, token) => {
   if (cursor < segment.length) {
     rebuilt += segment.slice(cursor)
   }
-  if (!forcedActiveLen && !forcedEscapedLen) {
+  if (!forcedEscapedLen) {
     return collapseMarkerEscapes(rebuilt, STAR_CHAR)
   }
   return rebuilt
 }
-
-const createRuntimePlan = createSharedRuntimePlan
 
 const isExactFigureReferenceLabel = (value) => {
   const match = parseFigureReferenceLabelAt(value, 0)
@@ -1825,6 +2127,8 @@ const convertManualFigureReferences = (children, className, strongTag, emphasisT
     if (
       (previous && previous.nesting === 1 && (previous.markup === '*' || previous.markup === '**'))
       || (next && next.nesting === -1 && (next.markup === '*' || next.markup === '**'))
+      || (previous && previous.type === 'text' && typeof previous.content === 'string' && previous.content.endsWith('*'))
+      || (next && next.type === 'text' && typeof next.content === 'string' && next.content.startsWith('*'))
     ) {
       continue
     }
@@ -1878,21 +2182,41 @@ const compileInlineTokenRunner = (profile) => {
       let blockHasManualFigureReference = figureReferenceManualEnabled
         && blockContent.indexOf('*') !== -1
         && hasFigureReferenceLabelCandidate(blockContent)
-      if (!blockHasStar && !blockHasPercent && !blockHasRuby && !blockHasManualFigureReference && !blockContent) {
+      const needsChildScan = (starEnabled && !blockHasStar)
+        || (percentEnabled && !blockHasPercent)
+        || (rubyEnabled && !blockHasRuby)
+        || (figureReferenceManualEnabled && !blockHasManualFigureReference)
+      if (needsChildScan) {
+        let childHasManualMarker = false
+        let childHasManualLabel = false
         for (let j = 0; j < blockToken.children.length; j++) {
           const token = blockToken.children[j]
           if (!token) continue
           if (
-            !blockHasManualFigureReference
+            figureReferenceManualEnabled
+            && !blockHasManualFigureReference
             && (token.type === 'strong_open' || token.type === 'em_open')
             && (token.markup === '**' || token.markup === '*')
           ) {
+            childHasManualMarker = true
+          }
+          if (token.type === 'text' && typeof token.content === 'string') {
+            if (!blockHasStar && token.content.indexOf(STAR_CHAR) !== -1) blockHasStar = true
+            if (!blockHasPercent && token.content.indexOf(PERCENT_MARKER) !== -1) blockHasPercent = true
+            if (!blockHasRuby && token.content.indexOf(RUBY_MARK_CHAR) !== -1) blockHasRuby = true
+            if (
+              figureReferenceManualEnabled
+              && !blockHasManualFigureReference
+              && childHasManualMarker
+              && !childHasManualLabel
+              && hasFigureReferenceLabelCandidate(token.content)
+            ) {
+              childHasManualLabel = true
+            }
+          }
+          if (childHasManualMarker && childHasManualLabel) {
             blockHasManualFigureReference = true
           }
-          if (token.type !== 'text' || typeof token.content !== 'string') continue
-          if (!blockHasStar && token.content.indexOf(STAR_CHAR) !== -1) blockHasStar = true
-          if (!blockHasPercent && token.content.indexOf(PERCENT_MARKER) !== -1) blockHasPercent = true
-          if (!blockHasRuby && token.content.indexOf(RUBY_MARK_CHAR) !== -1) blockHasRuby = true
           if (
             (!starEnabled || blockHasStar)
             && (!percentEnabled || blockHasPercent)
@@ -1915,21 +2239,40 @@ const compileInlineTokenRunner = (profile) => {
       const blockHasCommentMarker = blockHasStar || blockHasPercent
 
       if (isStarParagraph && starDeleteEnabled) {
-        children.__starCommentParagraphDelete = true
-        hideInlineTokensAfter(children, 0, '__starCommentDelete')
-        continue
+        if (getBalancedVisibleInlineRange(children).balanced) {
+          children.__starCommentParagraphDelete = true
+          state[PARAGRAPH_WRAPPER_ADJUST_NEEDED] = true
+          continue
+        }
       }
       if (isPercentParagraph && percentDeleteEnabled) {
-        children.__percentCommentParagraphDelete = true
-        hideInlineTokensAfter(children, 0, '__percentCommentDelete')
-        continue
+        if (getBalancedVisibleInlineRange(children).balanced) {
+          children.__percentCommentParagraphDelete = true
+          state[PARAGRAPH_WRAPPER_ADJUST_NEEDED] = true
+          continue
+        }
       }
 
       if (htmlEnabled && hasInlineHtmlTokens(children)) {
         ensureInlineHtmlContext(children)
       }
-      const markStarLine = starLineEnabled && blockHasStar
-      const markPercentLine = percentLineEnabled && blockHasPercent
+      const ignoredLineBlock = (starLineEnabled || percentLineEnabled)
+        && isIgnoredCommentLineToken(blockToken)
+      const hasLineCandidate = !ignoredLineBlock && (
+        (starLineEnabled && blockHasStar)
+        || (percentLineEnabled && blockHasPercent)
+      )
+      const sourceLineBreakCount = hasLineCandidate ? countStringLineBreaks(blockContent) : 0
+      const reliableLineBoundaries = hasLineCandidate
+        && hasReliableInlineLineBoundaries(sourceLineBreakCount, children)
+      const markStarLine = starLineEnabled
+        && blockHasStar
+        && !ignoredLineBlock
+        && reliableLineBoundaries
+      const markPercentLine = percentLineEnabled
+        && blockHasPercent
+        && !ignoredLineBlock
+        && reliableLineBoundaries
       if (markStarLine || markPercentLine) {
         markCommentLinesGlobal(
           children,
@@ -1937,7 +2280,11 @@ const compileInlineTokenRunner = (profile) => {
           starDeleteEnabled,
           markPercentLine,
           percentDeleteEnabled,
+          sourceLineBreakCount !== 0,
         )
+        if (children.__commentLineDeleteApplied) {
+          state[PARAGRAPH_WRAPPER_ADJUST_NEEDED] = true
+        }
       }
       if (blockHasManualFigureReference) {
         convertManualFigureReferences(
@@ -1949,14 +2296,17 @@ const compileInlineTokenRunner = (profile) => {
         if (!blockHasStar && !blockHasPercent && !blockHasRuby) continue
       }
 
-      const wrapStarParagraphInline = isStarParagraph && !starParagraphClassEnabled
-      const wrapPercentParagraphInline = isPercentParagraph && !percentParagraphClassEnabled
-      let paragraphWrapStart = -1
-      let paragraphWrapEnd = -1
-      if (wrapStarParagraphInline || wrapPercentParagraphInline) {
-        const paragraphWrapBounds = findParagraphWrapBounds(children)
-        paragraphWrapStart = paragraphWrapBounds[0]
-        paragraphWrapEnd = paragraphWrapBounds[1]
+      const wrapStarParagraphInline = isStarParagraph
+        && !starDeleteEnabled
+        && !starParagraphClassEnabled
+      const wrapPercentParagraphInline = isPercentParagraph
+        && !percentDeleteEnabled
+        && !percentParagraphClassEnabled
+      if (
+        (isStarParagraph && starParagraphClassEnabled)
+        || (isPercentParagraph && percentParagraphClassEnabled)
+      ) {
+        state[PARAGRAPH_WRAPPER_ADJUST_NEEDED] = true
       }
 
       for (let j = 0; j < children.length; j++) {
@@ -1970,21 +2320,21 @@ const compileInlineTokenRunner = (profile) => {
           if (htmlEnabled && token.meta && token.meta.__insideRawHtmlInline) {
             continue
           }
-          if (shouldNormalizeEscapes && blockHasCommentMarker) {
-            const normalized = normalizeEscapeSentinels(content, token)
-            if (normalized !== content) {
-              token.content = normalized
-              content = normalized
-            }
-          }
-          const meta = token.meta
-          const inStarLine = !!(starLineEnabled && meta && meta.__starLineGlobal)
-          const inPercentLine = !!(percentLineEnabled && meta && meta.__percentLineGlobal)
-          const needsWrap = wrapStarParagraphInline || wrapPercentParagraphInline || inStarLine || inPercentLine
           const hasRubyMarker = rubyEnabled && content.indexOf(RUBY_MARK_CHAR) !== -1
           const hasStarMarker = htmlEnabled && starInlineEnabled && content.indexOf(STAR_CHAR) !== -1
           const hasPercentMarker = htmlEnabled && percentInlineEnabled && content.indexOf(PERCENT_MARKER) !== -1
-          if (!needsWrap && !hasRubyMarker && !hasStarMarker && !hasPercentMarker) {
+          if (!hasRubyMarker && !hasStarMarker && !hasPercentMarker) {
+            // No length-changing transform can run in this branch, so escaped
+            // sentinels can be restored immediately without stale offsets.
+            if (shouldNormalizeEscapes && blockHasCommentMarker) {
+              const normalized = normalizeEscapeSentinels(
+                content,
+                token,
+                starEnabled,
+                percentEnabled,
+              )
+              if (normalized !== content) token.content = normalized
+            }
             continue
           }
 
@@ -2018,11 +2368,26 @@ const compileInlineTokenRunner = (profile) => {
               }
             }
             const hasRubyWrapper = htmlEnabled ? detectRubyWrapper(children, j) : false
-            const converted = convertRubyKnown(rebuilt, hasRubyWrapper)
-            if (converted !== rebuilt) {
-              rebuilt = converted
-              mutated = true
+            const insidePairedRuby = !!(token.meta && token.meta.__pairedRubyHtmlDepth)
+            if (!insidePairedRuby || hasRubyWrapper) {
+              const converted = convertRubyKnown(rebuilt, hasRubyWrapper)
+              if (converted !== rebuilt) {
+                rebuilt = converted
+                mutated = true
+              }
             }
+          }
+          // Ruby expansion can change every later source index in this token.
+          // Normalize escape sentinels afterward so forced-escaped marker
+          // positions are recorded against the string consumed below.
+          if (shouldNormalizeEscapes && blockHasCommentMarker) {
+            const normalized = normalizeEscapeSentinels(
+              rebuilt,
+              token,
+              starEnabled,
+              percentEnabled,
+            )
+            if (normalized !== rebuilt) rebuilt = normalized
           }
           if (hasStarMarker) {
             const converted = convertStarCommentInlineSegment(rebuilt, starDeleteEnabled, token)
@@ -2039,28 +2404,6 @@ const compileInlineTokenRunner = (profile) => {
             }
           }
 
-          let prefix = ''
-          let suffix = ''
-          if (wrapStarParagraphInline) {
-            if (j === paragraphWrapStart) prefix += '<span class="star-comment">'
-            if (j === paragraphWrapEnd) suffix = '</span>' + suffix
-          }
-          if (wrapPercentParagraphInline) {
-            if (j === paragraphWrapStart) prefix += '<span class="' + percentClass + '">'
-            if (j === paragraphWrapEnd) suffix = '</span>' + suffix
-          }
-          if (inStarLine && meta) {
-            if (meta.__starLineGlobalStart) prefix += '<span class="star-comment">'
-            if (meta.__starLineGlobalEnd) suffix = '</span>' + suffix
-          }
-          if (inPercentLine && meta) {
-            if (meta.__percentLineGlobalStart) prefix += '<span class="' + percentClass + '">'
-            if (meta.__percentLineGlobalEnd) suffix = '</span>' + suffix
-          }
-          if (prefix || suffix) {
-            rebuilt = prefix + rebuilt + suffix
-            mutated = true
-          }
           if (needsEscape) {
             forceHtmlInline = true
             const escaped = escapeInlineHtml(rebuilt, htmlFlagsForEscape)
@@ -2089,6 +2432,15 @@ const compileInlineTokenRunner = (profile) => {
           }
           continue
         }
+      }
+      if (wrapStarParagraphInline || wrapPercentParagraphInline || markStarLine || markPercentLine) {
+        insertCommentWrapperTokens(
+          state,
+          children,
+          wrapStarParagraphInline,
+          wrapPercentParagraphInline,
+          percentClass,
+        )
       }
     }
   }
@@ -2133,21 +2485,14 @@ const convertInlineTokens = (runtime, runnerCache, percentClass) => {
   }
 }
 
-const normalizePluginOptions = (md, option = {}) => {
-  const escapeHtml = md && md.utils && typeof md.utils.escapeHtml === 'function'
-    ? md.utils.escapeHtml
-    : fallbackEscapeHtml
-  const opt = normalizeSharedOptions(option)
-  const percentClass = normalizePercentClass(escapeHtml, opt.percentClass)
-  opt.percentClass = percentClass.raw
-  opt.percentClassEscaped = percentClass.escaped
-  return opt
-}
-
 function rendererInlineText (md, option = {}) {
   if (md.__rendererInlineTextInstalled) return
-  const opt = normalizePluginOptions(md, option)
+  const opt = normalizeSharedOptions(option)
   const runtime = createRuntimePlan(opt)
+  if (!runtime.anyEnabled) {
+    md.__rendererInlineTextInstalled = true
+    return
+  }
   const rubyEnabled = runtime.rubyEnabled
   const starEnabled = runtime.starEnabled
   const starDeleteEnabled = runtime.starDeleteEnabled
@@ -2163,13 +2508,18 @@ function rendererInlineText (md, option = {}) {
   const percentParagraphClassEnabled = runtime.percentParagraphClassEnabled
   const figureReferenceAutoEnabled = runtime.figureReferenceAutoEnabled
   const figureReferenceManualEnabled = runtime.figureReferenceManualEnabled
-  const anyEnabled = runtime.anyEnabled
   const markerEnabled = starEnabled || percentEnabled
   const inlinePreparseEnabled = runtime.starInlineEnabled
     || runtime.percentInlineEnabled
     || figureReferenceAutoEnabled
+  const inlineCommentPreparseEnabled = runtime.starInlineEnabled || runtime.percentInlineEnabled
   const coreTransformEnabled = rubyEnabled || markerEnabled || figureReferenceManualEnabled
-  const percentClass = opt.percentClassEscaped || DEFAULT_PERCENT_CLASS
+  const escapeHtml = md && md.utils && typeof md.utils.escapeHtml === 'function'
+    ? md.utils.escapeHtml
+    : fallbackEscapeHtml
+  const percentClass = percentEnabled
+    ? (escapeHtml(opt.percentClass) || DEFAULT_PERCENT_CLASS)
+    : DEFAULT_PERCENT_CLASS
   const needsParagraphSupport = !!(
     (starParagraphEnabled && starDeleteEnabled)
     || (starLineEnabled && starDeleteEnabled)
@@ -2178,33 +2528,22 @@ function rendererInlineText (md, option = {}) {
     || starParagraphClassEnabled
     || percentParagraphClassEnabled
   )
-  if (!anyEnabled) {
-    md.__rendererInlineTextInstalled = true
-    return
-  }
-
   if (coreTransformEnabled) {
     patchCoreRulerOrderGuard(md)
   }
 
-  if (starLineEnabled) {
-    ensureStarCommentLineCore(md)
-  }
-  if (percentLineEnabled) {
-    ensurePercentCommentLineCore(md)
+  if (starLineEnabled || percentLineEnabled) {
+    ensureCommentLineCores(md, starLineEnabled, percentLineEnabled)
   }
   if (needsParagraphSupport) {
     ensureParagraphWrapperCore(md, starParagraphClass, percentParagraphClass)
   }
-  if (starParagraphEnabled && starDeleteEnabled) {
-    ensureStarCommentParagraphDeleteCore(md)
-  }
-  if (percentParagraphEnabled && percentDeleteEnabled) {
-    ensurePercentCommentParagraphDeleteCore(md)
-  }
-
   if (markerEnabled) {
-    md.inline.ruler.before('escape', 'star_percent_escape_meta', applyEscapeMetaInlineRule)
+    md.inline.ruler.before(
+      'escape',
+      'star_percent_escape_meta',
+      createEscapeMetaInlineRule(starEnabled, percentEnabled),
+    )
   }
   if (inlinePreparseEnabled) {
     // Preserve the existing rule name as a compatibility anchor even though
@@ -2213,6 +2552,7 @@ function rendererInlineText (md, option = {}) {
       starDeleteMode: starDeleteEnabled,
       percentDeleteMode: percentDeleteEnabled,
       percentClass,
+      processLiteralSegment: inlineCommentPreparseEnabled ? createLiteralSegmentProcessor(md) : null,
     }))
   }
 

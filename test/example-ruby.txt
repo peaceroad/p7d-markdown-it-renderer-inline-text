@@ -16,6 +16,20 @@
 <p>ここには高出力<ruby>超電磁砲<rp>《</rp><rt>レールガン</rt><rp>》</rp></ruby>が装備されています。</p>
 
 [Markdown]
+活用例は<ruby>食べる《たべる》</ruby>です。
+[HTML]
+<p>活用例は<ruby>食べる<rp>《</rp><rt>たべる</rt><rp>》</rp></ruby>です。</p>
+[HTML:false]
+<p>活用例は<ruby>食べる<rp>《</rp><rt>たべる</rt><rp>》</rp></ruby>です。</p>
+
+[Markdown]
+表記例は<ruby>カタカナ《かたかな》</ruby>です。
+[HTML]
+<p>表記例は<ruby>カタカナ<rp>《</rp><rt>かたかな</rt><rp>》</rp></ruby>です。</p>
+[HTML:false]
+<p>表記例は<ruby>カタカナ<rp>《</rp><rt>かたかな</rt><rp>》</rp></ruby>です。</p>
+
+[Markdown]
 **ここ**には高出力<ruby>超電磁砲《レールガン》</ruby>が**装備**されています。
 [HTML]
 <p><strong>ここ</strong>には高出力<ruby>超電磁砲<rp>《</rp><rt>レールガン</rt><rp>》</rp></ruby>が<strong>装備</strong>されています。</p>

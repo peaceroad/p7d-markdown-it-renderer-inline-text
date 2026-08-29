@@ -67,5 +67,6 @@
 </ul>
 [HTML:delete]
 <ul>
+<li></li>
 <li>通常の行</li>
 </ul>

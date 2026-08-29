@@ -7,6 +7,7 @@ import {
   toText,
   createBackslashLookup,
   createRubyRegExp,
+  collectRubyWrapperPairsInLowerText,
   lineStartsWithStar,
   lineStartsWithPercent,
   isEscapedStar,
@@ -24,6 +25,8 @@ const DEFAULT_FULL_ANALYZE_THRESHOLD_RATIO = 0.02
 const NEVER_ESCAPED = () => false
 const DEFAULT_RUNTIME = createRuntimePlan({})
 const RUBY_REGEXP = createRubyRegExp()
+const CACHED_LINE_ANALYSIS = Symbol('cachedLineAnalysis')
+const EMPTY_INLINE_RANGES = Object.freeze([])
 
 const clampInt = (value, min, max, fallback) => {
   if (value == null) return fallback
@@ -35,7 +38,13 @@ const clampInt = (value, min, max, fallback) => {
   return int
 }
 
-const isBlankLine = (line) => line.trim() === ''
+const isBlankLine = (line) => {
+  for (let i = 0; i < line.length; i++) {
+    const code = line.charCodeAt(i)
+    if (code !== 32 && code !== 9) return false
+  }
+  return true
+}
 
 const resolvePositiveInt = (value, fallback) => {
   if (value == null) return fallback
@@ -67,7 +76,6 @@ const getReusableLineCache = (prevState, inlineProfileMask) => {
 }
 
 const setCacheEntry = (lineCache, key, value, cacheLimit) => {
-  lineCache.delete(key)
   lineCache.set(key, value)
   while (lineCache.size > cacheLimit) {
     const oldestKey = lineCache.keys().next().value
@@ -104,7 +112,7 @@ const createDisabledAnalyzeLines = (srcLines, inlineProfileMask, from = 0, to = 
     results[i - start] = {
       index: i,
       text,
-      inlineRanges: [],
+      inlineRanges: EMPTY_INLINE_RANGES,
       lineModeRange: null,
       paragraphType: null,
     }
@@ -295,7 +303,7 @@ const scanManualFigureReferenceRanges = (text, isEscapedAt, excludedRanges) => {
   return ranges
 }
 
-const scanRubyRangesInSegment = (text, start, end, out) => {
+const scanRubyRegExpRanges = (text, start, end, out) => {
   if (start >= end) return
   const rubyMarkPos = text.indexOf(RUBY_MARK_CHAR, start)
   if (rubyMarkPos === -1 || rubyMarkPos >= end) return
@@ -303,13 +311,6 @@ const scanRubyRangesInSegment = (text, start, end, out) => {
   let match
   while ((match = RUBY_REGEXP.exec(text)) !== null) {
     const full = match[0]
-    const wrappedBase = match[1]
-    const wrappedReading = match[2]
-    const plainBase = match[3]
-    const plainReading = match[4]
-    const base = wrappedBase || plainBase
-    const reading = wrappedReading || plainReading
-    if (!base || !reading) continue
     const absStart = match.index
     if (absStart >= end) break
     const absEnd = absStart + full.length
@@ -321,6 +322,63 @@ const scanRubyRangesInSegment = (text, start, end, out) => {
       text: full,
     })
   }
+}
+
+const scanRubyRangesInSegment = (text, start, end, out) => {
+  if (start >= end) return
+  const firstHtmlStart = text.indexOf('<', start)
+  if (firstHtmlStart === -1 || firstHtmlStart >= end) {
+    scanRubyRegExpRanges(text, start, end, out)
+    return
+  }
+  const lower = text.toLowerCase()
+  const firstOpen = lower.indexOf('<ruby>', start)
+  if (firstOpen === -1 || firstOpen + 6 > end) {
+    scanRubyRegExpRanges(text, start, end, out)
+    return
+  }
+
+  const { openPositions, matchingCloses } = collectRubyWrapperPairsInLowerText(
+    lower,
+    firstOpen,
+    end,
+  )
+
+  let cursor = start
+  for (let i = 0; i < openPositions.length; i++) {
+    const openPos = openPositions[i]
+    if (openPos < cursor) continue
+    scanRubyRegExpRanges(text, cursor, openPos, out)
+    const closePos = matchingCloses.get(openPos)
+    if (closePos === undefined) {
+      // Match renderer behavior for an unclosed wrapper: the tag is ordinary
+      // surrounding text and strict bare shorthand inside can still match.
+      // A later complete wrapper still owns its whole range, including when
+      // that inner wrapper is malformed shorthand.
+      cursor = openPos
+      continue
+    }
+
+    const wrapperEnd = closePos + 7
+    RUBY_REGEXP.lastIndex = openPos
+    const match = RUBY_REGEXP.exec(text)
+    if (
+      match
+      && match.index === openPos
+      && match.index + match[0].length === wrapperEnd
+      && match[1]
+      && match[2]
+    ) {
+      out.push({
+        type: 'ruby',
+        start: openPos,
+        end: wrapperEnd,
+        text: text.slice(openPos, wrapperEnd),
+      })
+    }
+    cursor = wrapperEnd
+  }
+  scanRubyRegExpRanges(text, cursor, end, out)
 }
 
 const scanInlineRanges = (text, runtime) => {
@@ -444,6 +502,32 @@ const analyzeLineFast = (line, runtime) => {
   return { inlineRanges, lineModeRange }
 }
 
+const createCachedLineAnalysis = (line, runtime) => {
+  const base = analyzeLineFast(line, runtime)
+  if (base.inlineRanges.length) {
+    for (let i = 0; i < base.inlineRanges.length; i++) {
+      Object.freeze(base.inlineRanges[i])
+    }
+    Object.freeze(base.inlineRanges)
+  } else {
+    base.inlineRanges = EMPTY_INLINE_RANGES
+  }
+  if (base.lineModeRange) Object.freeze(base.lineModeRange)
+  Object.defineProperty(base, CACHED_LINE_ANALYSIS, { value: line })
+  return Object.freeze(base)
+}
+
+const getCachedLineAnalysis = (lineCache, key) => {
+  const cached = lineCache.get(key)
+  if (cached && cached[CACHED_LINE_ANALYSIS] === key) {
+    // Reinsert hits below to keep the Map's insertion order as the LRU order.
+    lineCache.delete(key)
+    return cached
+  }
+  if (cached !== undefined) lineCache.delete(key)
+  return null
+}
+
 const fillParagraphTypes = (allLines, windowLines, blankFlags, runtime, from, to, paragraphTypes) => {
   let blockStart = from
   while (blockStart < to) {
@@ -537,10 +621,11 @@ const analyzeLines = (lines, runtime, prevState = null) => {
   for (let i = 0; i < lineCount; i++) {
     const line = srcLines[i]
     const key = line
-    let base = lineCache.get(key)
-    if (base) cacheHits++
-    if (!base) {
-      base = analyzeLineFast(line, activeRuntime)
+    let base = getCachedLineAnalysis(lineCache, key)
+    if (base) {
+      cacheHits++
+    } else {
+      base = createCachedLineAnalysis(line, activeRuntime)
     }
     setCacheEntry(lineCache, key, base, cacheLimit)
     results[i] = {
@@ -608,10 +693,11 @@ const analyzeLineWindow = (lines, runtime, fromLine, toLine, prevState = null, o
   for (let i = from; i < to; i++) {
     const line = windowLines[i - from]
     const key = line
-    let base = lineCache.get(key)
-    if (base) cacheHits++
-    if (!base) {
-      base = analyzeLineFast(line, activeRuntime)
+    let base = getCachedLineAnalysis(lineCache, key)
+    if (base) {
+      cacheHits++
+    } else {
+      base = createCachedLineAnalysis(line, activeRuntime)
     }
     setCacheEntry(lineCache, key, base, cacheLimit)
     results[i - from] = {

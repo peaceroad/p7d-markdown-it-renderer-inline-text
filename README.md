@@ -56,7 +56,11 @@ Input: 商品名はRAMEN2025《らーめんにーぜろにーごー》です。
 Output: <p>商品名は<ruby>RAMEN2025<rp>《</rp><rt>らーめんにーぜろにーごー</rt><rp>》</rp></ruby>です。</p>
 ```
 
-When the base text has long kanji runs or includes hiragana/katakana, use explicit `<ruby>...</ruby>` for predictable wrapping:
+When the base text has long kanji runs, spaces, or hiragana/katakana, use an
+explicit `<ruby>...</ruby>` boundary for predictable wrapping. The explicit
+form accepts nonempty plain-text base and reading fields without nested angle
+markup, raw angle characters, or extra ruby brackets. Bare shorthand keeps the
+stricter Han/ASCII base grammar:
 
 ```md
 Input: お店の名物<ruby>鯛茶漬《たいちゃづけ》</ruby>を紹介します。
@@ -64,6 +68,14 @@ Output: <p>お店の名物<ruby>鯛茶漬<rp>《</rp><rt>たいちゃづけ</rt>
 ```
 
 Ruby shorthand conversion works in both `html:true` and `html:false`. With `html:false`, HTML-like input is generally escaped, while ruby shorthand and explicit `<ruby>...</ruby>` wrappers are still rendered as ruby HTML.
+Each complete explicit wrapper owns its entire range. If that range contains a
+nested `<ruby>` wrapper or other inline markup, its shorthand is left
+unconverted instead of converting a bare-looking suffix inside the wrapper.
+With `html:true`, an existing parsed `<ruby>` wrapper may carry attributes;
+direct plain-text shorthand is converted inside that wrapper without creating
+a nested `<ruby>` element. Attribute-bearing wrappers remain escaped under
+`html:false`, where only the exact attribute-free shorthand wrapper is the
+explicit HTML exception.
 If the wrapper is unclosed (for example `<RUBY>寿司《すし》`), the wrapper text is treated as normal text and only shorthand part is converted.
 
 `html:false` example:
@@ -253,6 +265,25 @@ Output: <p>**春<span class="star-comment">★御膳**定★</span>食を案内�
 - `starCommentDelete: true` removes only `★...★` ranges.
 - `percentCommentDelete: true` removes only `%%...%%` ranges.
 
+In paragraph mode, delete removes only the marked paragraph. It does not delete
+the containing list item or neighboring paragraphs, and adjacent visible
+paragraphs are emitted without a placeholder blank line. If the marked
+paragraph is the only content of a list item, the structural empty `<li></li>`
+remains. If source inline HTML opens in that paragraph and closes outside it,
+paragraph deletion fails closed instead of orphaning the external close tag.
+
+Non-delete line and paragraph modes wrap the complete parsed inline range, so
+nested links, emphasis, and code spans remain inside balanced comment markup.
+If a link, emphasis run, or raw HTML element crosses a line boundary, line mode
+uses separate wrappers around the visible leaf tokens on the marked line rather
+than emitting overlapping tags. Line deletion likewise retains only the
+structural open/close tokens needed by surviving text on adjacent lines.
+Paragraph decoration uses the same leaf fallback when a raw element is not
+balanced inside the paragraph. A multiline raw HTML tag or comment held in one
+`html_inline` token, or an inline construct such as a multiline code span that
+normalizes away a source newline, is left unchanged in line mode because its
+individual editor lines cannot be isolated safely.
+
 ```js
 const md = MarkdownIt().use(rendererInlineText, {
   starComment: true,
@@ -363,6 +394,7 @@ Notes:
 
 - If `starCommentLine` is `true`, `starCommentParagraph` is disabled.
 - If `percentCommentLine` is `true`, `percentCommentParagraph` is disabled.
+- In paragraph mode, delete takes precedence over `starCommentParagraphClass` / `percentCommentParagraphClass`; a paragraph that cannot be deleted safely is left unchanged rather than falling back to a class.
 - Line and paragraph modes replace inline pair conversion for the same marker. A matching line or paragraph is wrapped only once, while marker pairs outside that mode's target remain literal.
 - Star and percent line modes can be enabled together; mixed ★/%% lines are classified independently, including delete mode.
 - `percentClass` is escaped via `md.utils.escapeHtml`.
@@ -400,6 +432,11 @@ Recommended editor workflow:
 - Paragraph types are resolved from the actual paragraph start even when a requested window or its context starts mid-paragraph.
 - Use `shouldFullAnalyze(changeCount, totalLines)` to decide when to fallback to full-document `analyzeLines(...)`.
 - Keep final HTML output on `markdown-it + plugin` (not analyzer output).
+- Results from `normalizeOptions(...)` and `createRuntimePlan(...)` are frozen. Pass a fresh option object when behavior changes so precedence and `inlineProfileMask` cannot drift after normalization.
+- Treat `inlineRanges` and `lineModeRange` returned by `analyzeLines(...)` and
+  `analyzeLineWindow(...)` as read-only. Cached range arrays and range objects
+  are frozen so duplicate lines and later incremental analyses cannot be
+  corrupted through shared references.
 
 Guaranteed parity scope:
 
@@ -418,6 +455,8 @@ Out of scope for strict parity:
 
 - full markdown-it token behavior (lists, links, emphasis nesting, fenced blocks)
 - HTML block/inline token boundary decisions made by markdown-it and other plugins
+- analyzer parity for source entities that markdown-it decodes before a manual
+  figure-reference or ruby decision
 - renderer-time wrapper suppression / list-item hiding behavior
 
 ## Notes
@@ -438,6 +477,13 @@ Out of scope for strict parity:
 - Raw `html_block` token bodies are not rewritten by this plugin.
 - HTML attributes are not rewritten.
 - Raw-text elements are skipped: `script`, `style`, `textarea`, `title`.
+- Inside literal-priority ★/%% ranges, enabled markdown-it `html_inline` and
+  `entity` rules remain authoritative: valid inline HTML is preserved,
+  character references are decoded as usual, and other `<`, `>`, and `&`
+  characters are escaped. Other Markdown delimiters in the range remain
+  literal. Preserved inline HTML must be structurally self-contained inside the
+  marker pair. If an opening or closing source tag would cross the generated
+  comment boundary, conversion and deletion both fail closed for that pair.
 - With `html:false`, HTML-like input is treated as text and escaped, but marker/ruby transforms still apply. Explicit `<ruby>...</ruby>` wrappers used with ruby shorthand are preserved.
 
 Block/inline example:

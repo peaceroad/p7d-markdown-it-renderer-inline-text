@@ -156,6 +156,10 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
         + ' <em>図1</em> <code>**図1**</code>',
     )
     assert.strictEqual(
+      md.renderInline('*図1*** **図1*** ***図1** \\**図1*'),
+      '<em>図1</em>** <strong>図1</strong>* *<strong>図1</strong> *<em>図1</em>',
+    )
+    assert.strictEqual(
       md.renderInline(
         '**Figure 3, 4** *Figures 3* **Figure 3, Fig. 4** *図3、、4*'
           + ' **Figure 3, and Figure 4** *Figures 3, and 4*',
@@ -570,6 +574,7 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
       starComment: true,
       percentComment: true,
     })
+    const baselineMd = mdit({ html: true })
     assert.strictEqual(
       md.render('文章中の★スターコメント★は処理されます。'),
       '<p>文章中の<span class="star-comment">★スターコメント★</span>は処理されます。</p>\n',
@@ -610,6 +615,18 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
       md.render('<script>const s="★dev★ %%x%% 漢字《かんじ》";</script>'),
       '<script>const s="★dev★ %%x%% 漢字《かんじ》";</script>',
     )
+    for (const src of [
+      '<script>const s="\\★x★";</script>',
+      '<script>const s="\\%%x%%";</script>',
+      '<style>.x::before{content:"\\★"}</style>',
+    ]) {
+      assert.strictEqual(md.render(src), baselineMd.render(src))
+    }
+    assert.strictEqual(
+      md.renderInline('<script><ruby></script> 漢字《かんじ》 </ruby>'),
+      '<script><ruby></script> '
+        + '<ruby>漢字<rp>《</rp><rt>かんじ</rt><rp>》</rp></ruby> </ruby>',
+    )
     assert.strictEqual(
       md.render('<div><!-- broken > ★x★ <span>★ok★</span></div>'),
       '<div><!-- broken > ★x★ <span>★ok★</span></div>',
@@ -628,6 +645,51 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     )
   }
 
+  // Explicit ruby wrappers reject angle characters in both fields so the
+  // renderer and analyzer keep the same fail-closed grammar in both HTML modes.
+  {
+    for (const html of [false, true]) {
+      const md = mdit({ html }).use(mdRendererInlineText, { ruby: true })
+      assert.strictEqual(
+        md.renderInline('<ruby>A>B《ab》</ruby>'),
+        '<ruby>A&gt;B《ab》</ruby>',
+      )
+      assert.strictEqual(
+        md.renderInline('<ruby>漢字《x>y》</ruby>'),
+        '<ruby>漢字《x&gt;y》</ruby>',
+      )
+      assert.strictEqual(
+        md.renderInline('<ruby>A<ruby>B《b》</ruby>C《c》</ruby>'),
+        '<ruby>A<ruby>B《b》</ruby>C《c》</ruby>',
+      )
+      assert.strictEqual(
+        md.renderInline('<ruby><span>A</span>漢字《かんじ》</ruby>'),
+        html
+          ? '<ruby><span>A</span>漢字《かんじ》</ruby>'
+          : '<ruby>&lt;span&gt;A&lt;/span&gt;漢字《かんじ》</ruby>',
+      )
+      assert.strictEqual(
+        md.renderInline('<ruby class="term">漢字《かんじ》</ruby>'),
+        html
+          ? '<ruby class="term">漢字<rp>《</rp><rt>かんじ</rt><rp>》</rp></ruby>'
+          : '&lt;ruby class=&quot;term&quot;&gt;'
+            + '<ruby>漢字<rp>《</rp><rt>かんじ</rt><rp>》</rp></ruby>&lt;/ruby&gt;',
+      )
+      assert.strictEqual(
+        md.renderInline('<ruby class="term"><span>A</span>漢字《かんじ》</ruby>'),
+        html
+          ? '<ruby class="term"><span>A</span>漢字《かんじ》</ruby>'
+          : '&lt;ruby class=&quot;term&quot;&gt;&lt;span&gt;A&lt;/span&gt;'
+            + '<ruby>漢字<rp>《</rp><rt>かんじ</rt><rp>》</rp></ruby>&lt;/ruby&gt;',
+      )
+      assert.strictEqual(
+        (md.renderInline('<ruby>寿司《すし》<ruby>A>B《ab》</ruby>')
+          .match(/<rp>《<\/rp>/g) || []).length,
+        1,
+      )
+    }
+  }
+
   // bracket/link scanning edge cases should stay stable (skipToken / silent path)
   {
     const md = mdit({ html: true }).use(mdRendererInlineText, {
@@ -643,6 +705,14 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
       '<p>a[<span class="percent-comment">%%b%%</span>c</p>\n',
     )
     assert.strictEqual(
+      md.render('a[\\\\★b★c'),
+      '<p>a[\\<span class="star-comment">★b★</span>c</p>\n',
+    )
+    assert.strictEqual(
+      md.render('a[\\\\%%b%%c'),
+      '<p>a[\\<span class="percent-comment">%%b%%</span>c</p>\n',
+    )
+    assert.strictEqual(
       md.render('[x★y★](https://example.com)'),
       '<p><a href="https://example.com">x<span class="star-comment">★y★</span></a></p>\n',
     )
@@ -652,7 +722,7 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     )
     assert.strictEqual(
       md.render('%%a\\%%%b%%'),
-      '<p><span class="percent-comment">%%a\\%%%</span>b%%</p>\n',
+      '<p><span class="percent-comment">%%a%%%</span>b%%</p>\n',
     )
   }
 
@@ -671,6 +741,66 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
         assert.strictEqual(md.renderInline(`前★x${slashes}★後`), `前★x${kept}★後`)
         assert.strictEqual(md.renderInline(`前%%x${slashes}%%後`), `前%%x${kept}%%後`)
       }
+      for (const run of [2, 4, 6]) {
+        const slashes = '\\'.repeat(run)
+        const kept = '\\'.repeat(run >> 1)
+        assert.strictEqual(
+          md.renderInline(`前${slashes}★x★`),
+          `前${kept}<span class="star-comment">★x★</span>`,
+        )
+        assert.strictEqual(
+          md.renderInline(`前${slashes}%%x%%`),
+          `前${kept}<span class="percent-comment">%%x%%</span>`,
+        )
+        assert.strictEqual(
+          md.renderInline(`前★x${slashes}★後`),
+          `前<span class="star-comment">★x${kept}★</span>後`,
+        )
+        assert.strictEqual(
+          md.renderInline(`前%%x${slashes}%%後`),
+          `前<span class="percent-comment">%%x${kept}%%</span>後`,
+        )
+      }
+
+      assert.strictEqual(
+        mdit({ html }).use(mdRendererInlineText, { percentComment: true }).renderInline('\\★x★'),
+        mdit({ html }).renderInline('\\★x★'),
+      )
+      assert.strictEqual(
+        mdit({ html }).use(mdRendererInlineText, { starComment: true }).renderInline('\\%%x%%'),
+        mdit({ html }).renderInline('\\%%x%%'),
+      )
+      assert.strictEqual(
+        mdit({ html }).use(mdRendererInlineText, { percentComment: true })
+          .renderInline('\uFDD0★ %%x%%'),
+        '\uFDD0★ <span class="percent-comment">%%x%%</span>',
+      )
+      assert.strictEqual(
+        mdit({ html }).use(mdRendererInlineText, { starComment: true })
+          .renderInline('\uFDD2%% ★x★'),
+        '\uFDD2%% <span class="star-comment">★x★</span>',
+      )
+    }
+  }
+
+  // Ruby expansion must not shift the token-meta indexes used by escaped
+  // comment markers that remain in the same joined text token.
+  {
+    for (const html of [false, true]) {
+      const md = mdit({ html }).use(mdRendererInlineText, {
+        ruby: true,
+        starComment: true,
+        percentComment: true,
+      })
+      assert.strictEqual(
+        md.renderInline('漢字《かんじ》 \\★x★ \\%%y%%'),
+        '<ruby>漢字<rp>《</rp><rt>かんじ</rt><rp>》</rp></ruby> ★x★ %%y%%',
+      )
+      assert.strictEqual(
+        md.renderInline('<ruby>基\\★底《よみ》</ruby> ★x★'),
+        '<ruby>基★底<rp>《</rp><rt>よみ</rt><rp>》</rp></ruby> '
+          + '<span class="star-comment">★x★</span>',
+      )
     }
   }
 
@@ -799,6 +929,184 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     }
   }
 
+  // Line and paragraph wrappers must surround complete Markdown token ranges.
+  // Closing a span inside a link/emphasis token would create overlapping HTML.
+  {
+    const tail = '[link](https://example.com) and *em* and `code`'
+    const cases = [
+      [{ starComment: true, starCommentLine: true }, '★comment', 'star-comment'],
+      [{ starComment: true, starCommentParagraph: true }, '★comment', 'star-comment'],
+      [{ percentComment: true, percentCommentLine: true }, '%%comment', 'percent-comment'],
+      [{ percentComment: true, percentCommentParagraph: true }, '%%comment', 'percent-comment'],
+    ]
+    for (const html of [false, true]) {
+      for (const [options, marker, className] of cases) {
+        assert.strictEqual(
+          mdit({ html }).use(mdRendererInlineText, options).renderInline(marker + ' ' + tail),
+          '<span class="' + className + '">' + marker + ' '
+            + '<a href="https://example.com">link</a> and <em>em</em> and <code>code</code></span>',
+        )
+      }
+    }
+
+    // When Markdown structure crosses a logical line boundary, one outer span
+    // would overlap the link/emphasis/raw-HTML tags. Wrap visible leaf tokens
+    // on that line instead, and preserve structural tokens in delete mode.
+    for (const html of [false, true]) {
+      for (const [marker, className, baseOptions] of [
+        ['★', 'star-comment', { starComment: true, starCommentLine: true }],
+        ['%%', 'percent-comment', { percentComment: true, percentCommentLine: true }],
+      ]) {
+        const source = marker + '[link\ncontinued](https://example.com)'
+        assert.strictEqual(
+          mdit({ html }).use(mdRendererInlineText, baseOptions).render(source),
+          '<p><span class="' + className + '">' + marker + '</span>'
+            + '<a href="https://example.com"><span class="' + className + '">link</span>\n'
+            + 'continued</a></p>\n',
+        )
+        assert.strictEqual(
+          mdit({ html }).use(mdRendererInlineText, {
+            ...baseOptions,
+            [marker === '★' ? 'starCommentDelete' : 'percentCommentDelete']: true,
+          }).render(source),
+          '<p><a href="https://example.com">continued</a></p>\n',
+        )
+      }
+    }
+    assert.strictEqual(
+      mdit({ html: true }).use(mdRendererInlineText, {
+        starComment: true,
+        starCommentLine: true,
+      }).render('★<b>raw\ncontinued</b>'),
+      '<p><span class="star-comment">★</span><b>'
+        + '<span class="star-comment">raw</span>\ncontinued</b></p>\n',
+    )
+    assert.strictEqual(
+      mdit({ html: true }).use(mdRendererInlineText, {
+        starComment: true,
+        starCommentLine: true,
+      }).render('★<script>raw\ncontinued</script>'),
+      '<p><span class="star-comment">★</span><script>raw\ncontinued</script></p>\n',
+    )
+    for (const [marker, baseOptions, deleteKey] of [
+      ['★', { starComment: true, starCommentLine: true }, 'starCommentDelete'],
+      ['%%', { percentComment: true, percentCommentLine: true }, 'percentCommentDelete'],
+    ]) {
+      const source = 'before<script>raw\n' + marker + 'inside</script>after'
+      const baseline = mdit({ html: true }).render(source)
+      assert.strictEqual(
+        mdit({ html: true }).use(mdRendererInlineText, baseOptions).render(source),
+        baseline,
+      )
+      assert.strictEqual(
+        mdit({ html: true }).use(mdRendererInlineText, {
+          ...baseOptions,
+          [deleteKey]: true,
+        }).render(source),
+        baseline,
+      )
+
+      const multilineTagSource = marker + '<span\nclass="note">raw</span>\ncontinued'
+      const multilineTagBaseline = mdit({ html: true }).render(multilineTagSource)
+      assert.strictEqual(
+        mdit({ html: true }).use(mdRendererInlineText, baseOptions).render(multilineTagSource),
+        multilineTagBaseline,
+      )
+      assert.strictEqual(
+        mdit({ html: true }).use(mdRendererInlineText, {
+          ...baseOptions,
+          [deleteKey]: true,
+        }).render(multilineTagSource),
+        multilineTagBaseline,
+      )
+
+      const multilineCodeSource = marker + '`code\ncontinued`\nafter'
+      const multilineCodeBaseline = mdit().render(multilineCodeSource)
+      assert.strictEqual(
+        mdit().use(mdRendererInlineText, baseOptions).render(multilineCodeSource),
+        multilineCodeBaseline,
+      )
+      assert.strictEqual(
+        mdit().use(mdRendererInlineText, {
+          ...baseOptions,
+          [deleteKey]: true,
+        }).render(multilineCodeSource),
+        multilineCodeBaseline,
+      )
+    }
+    assert.strictEqual(
+      mdit({ html: true }).use(mdRendererInlineText, {
+        starComment: true,
+        starCommentLine: true,
+        starCommentDelete: true,
+      }).render('★<b>raw\n\ncontinued</b>'),
+      '<p><b></p>\n<p>continued</b></p>\n',
+    )
+    assert.strictEqual(
+      mdit().use(mdRendererInlineText, {
+        starComment: true,
+        starCommentLine: true,
+      }).render('★a&#10;b'),
+      '<p><span class="star-comment">★a\nb</span></p>\n',
+    )
+    assert.strictEqual(
+      mdit().use(mdRendererInlineText, {
+        starComment: true,
+        starCommentLine: true,
+        starCommentDelete: true,
+      }).render('★a&#10;b'),
+      '',
+    )
+
+    // A paragraph-wide wrapper also needs a leaf fallback when malformed raw
+    // HTML does not close inside the paragraph. Delete mode fails closed
+    // because removing the paragraph would orphan the external close side.
+    assert.strictEqual(
+      mdit({ html: true }).use(mdRendererInlineText, {
+        starComment: true,
+        starCommentParagraph: true,
+      }).renderInline('★<b>raw'),
+      '<span class="star-comment">★</span><b><span class="star-comment">raw</span>',
+    )
+    assert.strictEqual(
+      mdit({ html: true }).use(mdRendererInlineText, {
+        starComment: true,
+        starCommentParagraph: true,
+        starCommentDelete: true,
+        starCommentParagraphClass: true,
+      }).render('★<b>raw\n\n★safe'),
+      '<p>★<b>raw</p>\n',
+    )
+
+    assert.strictEqual(
+      mdit().use(mdRendererInlineText, {
+        starComment: true,
+        starCommentParagraph: true,
+        percentComment: true,
+        percentCommentLine: true,
+      }).renderInline('★outer\n%%inner [link](https://example.com)'),
+      '<span class="star-comment">★outer\n'
+        + '<span class="percent-comment">%%inner <a href="https://example.com">link</a></span></span>',
+    )
+
+    const identityMd = mdit().use(mdRendererInlineText, {
+      starComment: true,
+      starCommentLine: true,
+    })
+    let capturedChildren = null
+    identityMd.core.ruler.after('inline', 'capture_comment_wrapper_children', (state) => {
+      const inline = state.tokens.find((token) => token.type === 'inline')
+      capturedChildren = inline && inline.children
+    })
+    const parsed = identityMd.parse('★comment [link](https://example.com)', {})
+    const children = parsed.find((token) => token.type === 'inline').children
+    assert.strictEqual(children, capturedChildren)
+    assert.deepStrictEqual(
+      children.map((token) => token.type),
+      ['html_inline', 'text', 'link_open', 'text', 'link_close', 'html_inline'],
+    )
+  }
+
   // Mixed star/percent line modes share one logical-line scan so deleting one
   // line cannot erase the break boundary needed to classify the next line.
   {
@@ -812,6 +1120,10 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     })
     assert.strictEqual(mdBothDelete.render('★star\n%%percent'), '')
     assert.strictEqual(mdBothDelete.render('%%percent\n★star'), '')
+    assert.strictEqual(
+      mdBothDelete.render('★[star\n%%percent](https://example.com)'),
+      '',
+    )
     assert.strictEqual(
       mdBothDelete.render('通常\n★star\n%%percent'),
       '<p>通常</p>\n',
@@ -828,6 +1140,31 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
       mdStarDelete.render('★star\n%%percent'),
       '<p><span class="percent-comment">%%percent</span></p>\n',
     )
+
+    // A delete mode for one marker must not hide the paragraph wrapper of the
+    // other marker's non-delete line mode.
+    for (const html of [false, true]) {
+      assert.strictEqual(
+        mdit({ html }).use(mdRendererInlineText, {
+          starComment: true,
+          starCommentLine: true,
+          starCommentDelete: true,
+          percentComment: true,
+          percentCommentLine: true,
+        }).render('%%keep'),
+        '<p><span class="percent-comment">%%keep</span></p>\n',
+      )
+      assert.strictEqual(
+        mdit({ html }).use(mdRendererInlineText, {
+          starComment: true,
+          starCommentLine: true,
+          percentComment: true,
+          percentCommentLine: true,
+          percentCommentDelete: true,
+        }).render('★keep'),
+        '<p><span class="star-comment">★keep</span></p>\n',
+      )
+    }
   }
 
   // Ignored block lines are indexed as ranges; markers in code stay untouched.
@@ -846,7 +1183,7 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     assert.ok(html.endsWith('<p><span class="star-comment">★line comment</span></p>\n'))
   }
 
-  // paragraph delete after a previous list item must not jump back to that list item
+  // Paragraph delete after a previous list item must not affect that list.
   {
     const src = [
       '# タイトル',
@@ -871,23 +1208,15 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
       starCommentParagraph: true,
       starCommentLine: false,
     })
+    let capturedTokenArray = null
+    md.core.ruler.after('inline', 'capture_paragraph_delete_token_array', (state) => {
+      capturedTokenArray = state.tokens
+    })
     const tokens = md.parse(src, {})
-    const deletedInlineIdx = tokens.findIndex((token) => (
+    assert.strictEqual(tokens, capturedTokenArray)
+    assert.strictEqual(tokens.findIndex((token) => (
       token.type === 'inline' && token.content === '★以下ソース★'
-    ))
-    assert.ok(deletedInlineIdx > 0)
-    assert.deepStrictEqual(
-      [tokens[deletedInlineIdx - 1], tokens[deletedInlineIdx + 1]].map((token) => ({
-        type: token.type,
-        tag: token.tag,
-        nesting: token.nesting,
-        hidden: token.hidden,
-      })),
-      [
-        { type: 'paragraph_open', tag: 'p', nesting: 1, hidden: true },
-        { type: 'paragraph_close', tag: 'p', nesting: -1, hidden: true },
-      ],
-    )
+    )), -1)
     assert.strictEqual(
       md.render(src),
       '<h1>タイトル</h1>\n'
@@ -897,7 +1226,6 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
         + '</ul>\n'
         + '<p>本文。</p>\n'
         + '<hr>\n'
-        + '\n'
         + '<ul>\n'
         + '<li>source item\n'
         + '<ul>\n'
@@ -908,7 +1236,7 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     )
   }
 
-  // percent paragraph delete shares the same list-boundary guard
+  // Percent paragraph delete follows the same preceding-list boundary.
   {
     const src = [
       '- [source](https://example.com)',
@@ -932,10 +1260,89 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
         + '<li><a href="https://example.com">source</a></li>\n'
         + '</ul>\n'
         + '<hr>\n'
-        + '\n'
         + '<ul>\n'
         + '<li>source item</li>\n'
         + '</ul>\n',
+    )
+  }
+
+  // The guarded late transform treats live inline children as authoritative.
+  // Earlier core rules may replace them without updating inline.content or src.
+  {
+    const mdDelete = mdit().use(mdRendererInlineText, {
+      starComment: true,
+      starCommentParagraph: true,
+      starCommentDelete: true,
+    })
+    mdDelete.core.ruler.after('text_join', 'inject_star_paragraph_for_test', (state) => {
+      const inline = state.tokens.find((token) => token.type === 'inline')
+      const hidden = new state.Token('text', '', 0)
+      hidden.content = 'hidden decoy'
+      hidden.hidden = true
+      const text = new state.Token('text', '', 0)
+      text.content = '★injected★'
+      inline.children = [hidden, text]
+    })
+    assert.strictEqual(mdDelete.render('visible source'), '')
+
+    const mdRuby = mdit().use(mdRendererInlineText, {
+      ruby: true,
+      starComment: true,
+    })
+    mdRuby.core.ruler.after('text_join', 'inject_ruby_for_test', (state) => {
+      const inline = state.tokens.find((token) => token.type === 'inline')
+      const text = new state.Token('text', '', 0)
+      text.content = '漢字《かんじ》'
+      inline.children = [text]
+    })
+    assert.strictEqual(
+      mdRuby.render('★source marker'),
+      '<p><ruby>漢字<rp>《</rp><rt>かんじ</rt><rp>》</rp></ruby></p>\n',
+    )
+
+    const mdIgnoredLine = mdit().use(mdRendererInlineText, {
+      starComment: true,
+      starCommentLine: true,
+    })
+    mdIgnoredLine.core.ruler.after('text_join', 'inject_ignored_star_line_for_test', (state) => {
+      const inline = state.tokens.find((token) => token.type === 'inline')
+      const text = new state.Token('text', '', 0)
+      text.content = '★injected★'
+      inline.tag = 'math'
+      inline.children = [text]
+    })
+    assert.strictEqual(mdIgnoredLine.render('visible source'), '<p>★injected★</p>\n')
+  }
+
+  // Paragraph delete removes only the marked paragraph. Other paragraphs in
+  // the same list item keep their wrappers and inline content.
+  {
+    const expected = '<ul>\n'
+      + '<li>\n'
+      + '<p>visible first</p>\n'
+      + '<p>visible third</p>\n'
+      + '</li>\n'
+      + '<li>\n'
+      + '<p>next</p>\n'
+      + '</li>\n'
+      + '</ul>\n'
+    const starSource = '- visible first\n\n  ★delete★\n\n  visible third\n\n- next'
+    const percentSource = '- visible first\n\n  %%delete%%\n\n  visible third\n\n- next'
+    assert.strictEqual(
+      mdit().use(mdRendererInlineText, {
+        starComment: true,
+        starCommentParagraph: true,
+        starCommentDelete: true,
+      }).render(starSource),
+      expected,
+    )
+    assert.strictEqual(
+      mdit().use(mdRendererInlineText, {
+        percentComment: true,
+        percentCommentParagraph: true,
+        percentCommentDelete: true,
+      }).render(percentSource),
+      expected,
     )
   }
 
@@ -1126,6 +1533,102 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     assert.strictEqual(md.renderInline(src), raw)
     md.options.html = false
     assert.strictEqual(md.renderInline(src), escaped)
+  }
+
+  // Literal-priority comment parsing keeps Markdown delimiters literal while
+  // matching markdown-it's entity and inline-HTML handling.
+  {
+    const baselineBody = '&copy; &bogus; &#60; <x>ok</x> <not closed'
+    for (const html of [false, true]) {
+      const baseline = mdit({ html }).renderInline(baselineBody)
+      const rendered = mdit({ html }).use(mdRendererInlineText, { starComment: true })
+        .renderInline('★' + baselineBody + '★')
+      assert.strictEqual(
+        rendered,
+        '<span class="star-comment">★' + baseline + '★</span>',
+      )
+    }
+
+    const source = '★**literal** &copy; &bogus; &#60; <x>ok</x> <not closed★'
+    const escaped = '<span class="star-comment">★**literal** © &amp;bogus; &lt; '
+      + '&lt;x&gt;ok&lt;/x&gt; &lt;not closed★</span>'
+    const raw = '<span class="star-comment">★**literal** © &amp;bogus; &lt; '
+      + '<x>ok</x> &lt;not closed★</span>'
+    assert.strictEqual(
+      mdit({ html: false }).use(mdRendererInlineText, { starComment: true }).renderInline(source),
+      escaped,
+    )
+    assert.strictEqual(
+      mdit({ html: true }).use(mdRendererInlineText, { starComment: true }).renderInline(source),
+      raw,
+    )
+    assert.strictEqual(
+      mdit({ html: true }).use(mdRendererInlineText, { percentComment: true })
+        .renderInline('%%&copy; <not closed%%'),
+      '<span class="percent-comment">%%© &lt;not closed%%</span>',
+    )
+
+    // Literal-priority spans may contain balanced inline HTML, but must not
+    // open or close a source element across the generated span boundary.
+    for (const [marker, baseOptions, deleteKey] of [
+      ['★', { starComment: true }, 'starCommentDelete'],
+      ['%%', { percentComment: true }, 'percentCommentDelete'],
+    ]) {
+      for (const source of [
+        marker + '<b>raw' + marker + 'tail</b>',
+        '<b>' + marker + 'raw</b>' + marker,
+        '[' + marker + '<b>raw' + marker + 'tail</b>](https://example.com)',
+      ]) {
+        const baseline = mdit({ html: true }).renderInline(source)
+        assert.strictEqual(
+          mdit({ html: true }).use(mdRendererInlineText, baseOptions).renderInline(source),
+          baseline,
+        )
+        assert.strictEqual(
+          mdit({ html: true }).use(mdRendererInlineText, {
+            ...baseOptions,
+            [deleteKey]: true,
+          }).renderInline(source),
+          baseline,
+        )
+      }
+      assert.strictEqual(
+        mdit({ html: true }).use(mdRendererInlineText, baseOptions)
+          .renderInline(marker + '<b>raw</b>' + marker),
+        '<span class="' + (marker === '★' ? 'star-comment' : 'percent-comment') + '">'
+          + marker + '<b>raw</b>' + marker + '</span>',
+      )
+      const rawTextBody = '<script>const tag="<b>";</script>'
+      assert.strictEqual(
+        mdit({ html: true }).use(mdRendererInlineText, baseOptions)
+          .renderInline(marker + rawTextBody + marker),
+        '<span class="' + (marker === '★' ? 'star-comment' : 'percent-comment') + '">'
+          + marker + mdit({ html: true }).renderInline(rawTextBody) + marker + '</span>',
+      )
+    }
+
+    const disabled = mdit({ html: true }).use(mdRendererInlineText, { starComment: true })
+    disabled.disable(['html_inline', 'entity'])
+    assert.strictEqual(
+      disabled.renderInline('★&copy; <x>ok</x>★'),
+      '<span class="star-comment">★&amp;copy; &lt;x&gt;ok&lt;/x&gt;★</span>',
+    )
+
+    const toggled = mdit().use(mdRendererInlineText, { starComment: true })
+    assert.strictEqual(
+      toggled.renderInline('★&copy;★'),
+      '<span class="star-comment">★©★</span>',
+    )
+    toggled.disable('entity')
+    assert.strictEqual(
+      toggled.renderInline('★&copy;★'),
+      '<span class="star-comment">★&amp;copy;★</span>',
+    )
+    toggled.enable('entity')
+    assert.strictEqual(
+      toggled.renderInline('★&copy;★'),
+      '<span class="star-comment">★©★</span>',
+    )
   }
 
   // The shared preparse is installed for inline comments or figure references.

@@ -11,8 +11,11 @@ export const DEFAULT_FIGURE_REFERENCE_TAG = 'span'
 const FIGURE_REFERENCE_TAGS = new Set(['span', 'b', 'i'])
 const RUBY_BASE_CONTENT = '[\\p{sc=Han}0-9A-Za-z.\\-_]+'
 const RUBY_BASE_FALLBACK_CONTENT = '[\\u3400-\\u4DBF\\u4E00-\\u9FFF\\uF900-\\uFAFF0-9A-Za-z.\\-_]+'
-const RUBY_REGEXP_CONTENT = '(?:<ruby>(' + RUBY_BASE_CONTENT + ')《([^》]+?)》<\\/ruby>|(' + RUBY_BASE_CONTENT + ')《([^》]+?)》)'
-const RUBY_REGEXP_FALLBACK_CONTENT = '(?:<ruby>(' + RUBY_BASE_FALLBACK_CONTENT + ')《([^》]+?)》<\\/ruby>|(' + RUBY_BASE_FALLBACK_CONTENT + ')《([^》]+?)》)'
+// An explicit <ruby> wrapper is the author-controlled boundary, so its base
+// may contain kana and spaces. Bare shorthand stays deliberately strict.
+const RUBY_WRAPPED_FIELD_CONTENT = '[^<>《》\\uFDD4\\uFDD5]+'
+const RUBY_REGEXP_CONTENT = '(?:<ruby>(' + RUBY_WRAPPED_FIELD_CONTENT + ')《(' + RUBY_WRAPPED_FIELD_CONTENT + ')》<\\/ruby>|(' + RUBY_BASE_CONTENT + ')《([^》]+?)》)'
+const RUBY_REGEXP_FALLBACK_CONTENT = '(?:<ruby>(' + RUBY_WRAPPED_FIELD_CONTENT + ')《(' + RUBY_WRAPPED_FIELD_CONTENT + ')》<\\/ruby>|(' + RUBY_BASE_FALLBACK_CONTENT + ')《([^》]+?)》)'
 const BACKSLASH_TABLE_MIN_LENGTH = 256
 const NORMALIZED_OPTIONS = Symbol('normalizedOptions')
 
@@ -20,6 +23,50 @@ export const toText = (value) => {
   if (typeof value === 'string') return value
   if (value == null) return ''
   return String(value)
+}
+
+export const isValidExplicitRubyField = (value) => {
+  if (typeof value !== 'string' || !value) return false
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (
+      code === 60 || code === 62 // < >
+      || code === 0x300A || code === 0x300B // 《 》
+      || code === 0xFDD4 || code === 0xFDD5 // reserved masked < >
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+export const collectRubyWrapperPairsInLowerText = (lowerText, start = 0, max = lowerText.length) => {
+  const openPositions = []
+  const matchingCloses = new Map()
+  if (typeof lowerText !== 'string' || start < 0 || start >= max) {
+    return { openPositions, matchingCloses }
+  }
+  const limit = Math.min(lowerText.length, max)
+  const openStack = []
+  let cursor = start
+  while (cursor < limit) {
+    const nextOpen = lowerText.indexOf('<ruby>', cursor)
+    const nextClose = lowerText.indexOf('</ruby>', cursor)
+    const hasOpen = nextOpen !== -1 && nextOpen + 6 <= limit
+    const hasClose = nextClose !== -1 && nextClose + 7 <= limit
+    if (!hasOpen && !hasClose) break
+    if (hasOpen && (!hasClose || nextOpen < nextClose)) {
+      openStack.push(nextOpen)
+      openPositions.push(nextOpen)
+      cursor = nextOpen + 6
+      continue
+    }
+    if (openStack.length) {
+      matchingCloses.set(openStack.pop(), nextClose)
+    }
+    cursor = nextClose + 7
+  }
+  return { openPositions, matchingCloses }
 }
 
 const normalizeClassString = (value, fallbackClass) => {
@@ -277,7 +324,7 @@ export const createBackslashLookup = (text) => {
 export const createRubyRegExp = () => {
   try {
     return new RegExp(RUBY_REGEXP_CONTENT, 'ugi')
-  } catch (err) {
+  } catch {
     return new RegExp(RUBY_REGEXP_FALLBACK_CONTENT, 'gi')
   }
 }
@@ -357,15 +404,15 @@ export const normalizeOptions = (option = {}) => {
   opt.figureReferenceTag = normalizeFigureReferenceTag(opt.figureReferenceTag)
   opt.figureReferenceManualTagFromMarker = !!opt.figureReferenceManualTagFromMarker
   opt.figureReferenceClass = normalizeClassString(opt.figureReferenceClass, DEFAULT_FIGURE_REFERENCE_CLASS)
-  opt.__isNormalized = true
   Object.defineProperty(opt, NORMALIZED_OPTIONS, { value: true })
-  return opt
+  return Object.freeze(opt)
 }
 
 export const createRuntimePlan = (option = {}) => {
   // `createRuntimePlan` is public through the analyzer subpath. Do not trust the
   // string-keyed internal hint on caller-owned objects. The module-private
-  // symbol keeps normalized options idempotent without exposing a bypass.
+  // symbol and frozen result keep normalized options idempotent without
+  // exposing a bypass or allowing precedence to drift after normalization.
   const opt = option && option[NORMALIZED_OPTIONS] ? option : normalizeOptions(option)
   const rubyEnabled = !!opt.ruby
   const starEnabled = !!opt.starComment
@@ -374,13 +421,17 @@ export const createRuntimePlan = (option = {}) => {
   const starParagraphEnabled = !!opt.starCommentParagraph
   const starLineEnabled = !!opt.starCommentLine
   const starInlineEnabled = !!(starEnabled && !starParagraphEnabled && !starLineEnabled)
-  const starParagraphClass = starParagraphEnabled ? (opt.starCommentParagraphClass || '') : ''
+  const starParagraphClass = starParagraphEnabled && !starDeleteEnabled
+    ? (opt.starCommentParagraphClass || '')
+    : ''
   const starParagraphClassEnabled = !!starParagraphClass
   const percentDeleteEnabled = !!opt.percentCommentDelete
   const percentParagraphEnabled = !!opt.percentCommentParagraph
   const percentLineEnabled = !!opt.percentCommentLine
   const percentInlineEnabled = !!(percentEnabled && !percentParagraphEnabled && !percentLineEnabled)
-  const percentParagraphClass = percentParagraphEnabled ? (opt.percentCommentParagraphClass || '') : ''
+  const percentParagraphClass = percentParagraphEnabled && !percentDeleteEnabled
+    ? (opt.percentCommentParagraphClass || '')
+    : ''
   const percentParagraphClassEnabled = !!percentParagraphClass
   const figureReferenceAutoEnabled = !!opt.figureReferenceAuto
   const figureReferenceManualEnabled = !!opt.figureReferenceManual
@@ -389,20 +440,18 @@ export const createRuntimePlan = (option = {}) => {
   const figureReferenceClass = opt.figureReferenceClass
   const anyEnabled = rubyEnabled || starEnabled || percentEnabled
     || figureReferenceAutoEnabled || figureReferenceManualEnabled
+  // Cache only analyzer-visible recognition modes. Delete and paragraph-class
+  // policies change rendering, but not the cached inline or line ranges.
   const inlineProfileMask = (rubyEnabled ? 1 : 0)
     | (starEnabled ? 2 : 0)
-    | (starDeleteEnabled ? 4 : 0)
     | (starParagraphEnabled ? 8 : 0)
     | (starLineEnabled ? 16 : 0)
     | (percentEnabled ? 32 : 0)
-    | (percentDeleteEnabled ? 64 : 0)
     | (percentParagraphEnabled ? 128 : 0)
     | (percentLineEnabled ? 256 : 0)
-    | (starParagraphClassEnabled ? 512 : 0)
-    | (percentParagraphClassEnabled ? 1024 : 0)
     | (figureReferenceAutoEnabled ? 2048 : 0)
     | (figureReferenceManualEnabled ? 4096 : 0)
-  return {
+  return Object.freeze({
     rubyEnabled,
     starEnabled,
     starDeleteEnabled,
@@ -425,5 +474,5 @@ export const createRuntimePlan = (option = {}) => {
     figureReferenceClass,
     anyEnabled,
     inlineProfileMask,
-  }
+  })
 }

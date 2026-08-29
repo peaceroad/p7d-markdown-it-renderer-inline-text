@@ -40,6 +40,7 @@ export const runAnalyzerAssertions = ({ mdit, mdRendererInlineText }) => {
     assert.strictEqual(normalized.figureReferenceTag, 'b')
     assert.strictEqual(normalized.figureReferenceManualTagFromMarker, true)
     assert.strictEqual(normalized.figureReferenceClass, 'figure-number')
+    assert.strictEqual(Object.isFrozen(normalized), true)
   }
 
   {
@@ -61,6 +62,26 @@ export const runAnalyzerAssertions = ({ mdit, mdRendererInlineText }) => {
     assert.strictEqual(runtime.figureReferenceTag, 'span')
     assert.strictEqual(runtime.figureReferenceManualTagFromMarker, false)
     assert.strictEqual(runtime.figureReferenceClass, 'f-ref')
+    assert.strictEqual(Object.isFrozen(runtime), true)
+  }
+
+  // Delete mode owns the paragraph action, so the effective runtime should
+  // not advertise a class policy that the renderer will never apply.
+  {
+    const runtime = createRuntimePlan({
+      starComment: true,
+      starCommentParagraph: true,
+      starCommentDelete: true,
+      starCommentParagraphClass: true,
+      percentComment: true,
+      percentCommentParagraph: true,
+      percentCommentDelete: true,
+      percentCommentParagraphClass: true,
+    })
+    assert.strictEqual(runtime.starParagraphClass, '')
+    assert.strictEqual(runtime.starParagraphClassEnabled, false)
+    assert.strictEqual(runtime.percentParagraphClass, '')
+    assert.strictEqual(runtime.percentParagraphClassEnabled, false)
   }
 
   {
@@ -319,6 +340,32 @@ export const runAnalyzerAssertions = ({ mdit, mdRendererInlineText }) => {
       unclosed.map((r) => [r.type, r.text]),
       [['ruby', '寿司《すし》']],
     )
+
+    const mixedKana = scanInlineRanges('<ruby>食べる《たべる》</ruby>', runtime)
+    assert.deepStrictEqual(
+      mixedKana.map((r) => [r.type, r.text]),
+      [['ruby', '<ruby>食べる《たべる》</ruby>']],
+    )
+
+    assert.deepStrictEqual(
+      scanInlineRanges('<ruby>食べ物《たべもの》 extra</ruby>', runtime),
+      [],
+    )
+    assert.deepStrictEqual(scanInlineRanges('<ruby>A>B《ab》</ruby>', runtime), [])
+    assert.deepStrictEqual(scanInlineRanges('<ruby>漢字《x>y》</ruby>', runtime), [])
+    assert.deepStrictEqual(
+      scanInlineRanges('<ruby>A<ruby>B《b》</ruby>C《c》</ruby>', runtime),
+      [],
+    )
+    assert.deepStrictEqual(
+      scanInlineRanges('<ruby><span>A</span>漢字《かんじ》</ruby>', runtime),
+      [],
+    )
+    assert.deepStrictEqual(
+      scanInlineRanges('<ruby>寿司《すし》<ruby>A>B《ab》</ruby>', runtime)
+        .map((range) => range.text),
+      ['寿司《すし》'],
+    )
   }
 
   {
@@ -334,6 +381,17 @@ export const runAnalyzerAssertions = ({ mdit, mdRendererInlineText }) => {
     assert.strictEqual(analyzed.lines[0].paragraphType, 'star')
     assert.strictEqual(analyzed.lines[1].paragraphType, 'star')
     assert.strictEqual(analyzed.lines[3].paragraphType, null)
+
+    // Markdown blank lines use ASCII spaces/tabs. A fullwidth space remains
+    // inline paragraph content and must not split the analyzer paragraph.
+    const fullwidthSpace = analyzeLines(
+      ['★段落コメントです。', '　', '続きです。'],
+      runtime,
+    )
+    assert.deepStrictEqual(
+      fullwidthSpace.lines.map((line) => line.paragraphType),
+      ['star', 'star', 'star'],
+    )
   }
 
   {
@@ -350,6 +408,38 @@ export const runAnalyzerAssertions = ({ mdit, mdRendererInlineText }) => {
     assert.ok(second.stats.cacheHits >= 2)
   }
 
+  // Cached range payloads are shared intentionally, but immutable so one line
+  // or caller cannot corrupt duplicate lines and later incremental results.
+  {
+    const runtime = createRuntimePlan({ starComment: true })
+    const first = analyzeLines(['前★注★後', '前★注★後'], runtime)
+    assert.strictEqual(first.lines[0].inlineRanges, first.lines[1].inlineRanges)
+    assert.ok(Object.isFrozen(first.lines[0].inlineRanges))
+    assert.ok(Object.isFrozen(first.lines[0].inlineRanges[0]))
+    assert.throws(() => {
+      first.lines[0].inlineRanges[0].start = 99
+    }, TypeError)
+    assert.throws(() => {
+      first.lines[0].inlineRanges.push({ type: 'fake' })
+    }, TypeError)
+
+    // A caller can replace or move entries in the exposed Map, but unbranded
+    // and wrong-source values are rejected instead of being returned.
+    const branded = first.state.lineCache.get('前★注★後')
+    first.state.lineCache.set('別の行', branded)
+    const moved = analyzeLines(['別の行'], runtime, first.state)
+    assert.strictEqual(moved.stats.cacheHits, 0)
+    assert.deepStrictEqual(moved.lines[0].inlineRanges, [])
+
+    first.state.lineCache.set('前★注★後', { inlineRanges: [{ type: 'fake' }], lineModeRange: null })
+    const second = analyzeLines(['前★注★後'], runtime, first.state)
+    assert.strictEqual(second.stats.cacheHits, 0)
+    assert.deepStrictEqual(
+      second.lines[0].inlineRanges.map((range) => range.type),
+      ['star'],
+    )
+  }
+
   {
     const runtimeA = createRuntimePlan({ starComment: true, percentComment: true })
     const runtimeB = createRuntimePlan({ starComment: true, percentComment: false })
@@ -358,6 +448,31 @@ export const runAnalyzerAssertions = ({ mdit, mdRendererInlineText }) => {
     assert.strictEqual(next.state.inlineProfileMask, runtimeB.inlineProfileMask)
     assert.strictEqual(next.state.lineCache.size, 1)
     assert.strictEqual(next.stats.cacheHits, 0)
+  }
+
+  // Renderer-only delete and paragraph-class policies do not change analyzer
+  // ranges, so incremental line-cache entries remain reusable across them.
+  {
+    const runtimePlain = createRuntimePlan({
+      starComment: true,
+      starCommentParagraph: true,
+      percentComment: true,
+      percentCommentParagraph: true,
+    })
+    const runtimeStyledDelete = createRuntimePlan({
+      starComment: true,
+      starCommentParagraph: true,
+      starCommentDelete: true,
+      starCommentParagraphClass: true,
+      percentComment: true,
+      percentCommentParagraph: true,
+      percentCommentDelete: true,
+      percentCommentParagraphClass: true,
+    })
+    assert.strictEqual(runtimePlain.inlineProfileMask, runtimeStyledDelete.inlineProfileMask)
+    const first = analyzeLines(['★star★', '%%percent%%'], runtimePlain)
+    const next = analyzeLines(['★star★', '%%percent%%'], runtimeStyledDelete, first.state)
+    assert.strictEqual(next.stats.cacheHits, 2)
   }
 
   {
@@ -433,6 +548,10 @@ export const runAnalyzerAssertions = ({ mdit, mdRendererInlineText }) => {
     assert.deepStrictEqual(
       expandToParagraphBoundaries(lines, 3, 4),
       { fromLine: 3, toLine: 5 },
+    )
+    assert.deepStrictEqual(
+      expandToParagraphBoundaries(['一行目', '　', '三行目'], 1, 2),
+      { fromLine: 0, toLine: 3 },
     )
   }
 

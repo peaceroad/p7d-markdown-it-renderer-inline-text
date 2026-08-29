@@ -22,14 +22,14 @@
 [Markdown]
 文章中の★スターコメント\★は★処理★されます。
 [HTML]
-<p>文章中の<span class="star-comment">★スターコメント\★は★</span>処理★されます。</p>
+<p>文章中の<span class="star-comment">★スターコメント★は★</span>処理★されます。</p>
 [HTML:delete]
 <p>文章中の処理★されます。</p>
 
 [Markdown]
 この★スターコメント\★は★処理★されます。
 [HTML]
-<p>この<span class="star-comment">★スターコメント\★は★</span>処理★されます。</p>
+<p>この<span class="star-comment">★スターコメント★は★</span>処理★されます。</p>
 [HTML:delete]
 <p>この処理★されます。</p>
 
@@ -168,7 +168,7 @@
 [Markdown]
 文章中★のスターコメント\\★は処理されます。
 [HTML]
-<p>文章中<span class="star-comment">★のスターコメント\\★</span>は処理されます。</p>
+<p>文章中<span class="star-comment">★のスターコメント\★</span>は処理されます。</p>
 [HTML:delete]
 <p>文章中は処理されます。</p>
 
@@ -182,9 +182,9 @@
 [Markdown]
 文章中\\★のスターコメント★は処理されます。
 [HTML]
-<p>文章中<span class="star-comment">★のスターコメント★</span>は処理されます。</p>
+<p>文章中\<span class="star-comment">★のスターコメント★</span>は処理されます。</p>
 [HTML:delete]
-<p>文章中は処理されます。</p>
+<p>文章中\は処理されます。</p>
 
 [Markdown]
 文章中\\\★のスターコメント★は処理されます。
@@ -196,16 +196,16 @@
 [Markdown]
 文章中\\★のスターコメント\\★は処理されます。
 [HTML]
-<p>文章中<span class="star-comment">★のスターコメント\★</span>は処理されます。</p>
+<p>文章中\<span class="star-comment">★のスターコメント\★</span>は処理されます。</p>
 [HTML:delete]
-<p>文章中は処理されます。</p>
+<p>文章中\は処理されます。</p>
 
 [Markdown]
 文章中★の<span>スターコメント</span>\\★は処理されます。
 [HTML]
-<p>文章中<span class="star-comment">★の<span>スターコメント</span>\\★</span>は処理されます。</p>
+<p>文章中<span class="star-comment">★の<span>スターコメント</span>\★</span>は処理されます。</p>
 [HTML:false]
-<p>文章中<span class="star-comment">★の&lt;span&gt;スターコメント&lt;/span&gt;\\★</span>は処理されます。</p>
+<p>文章中<span class="star-comment">★の&lt;span&gt;スターコメント&lt;/span&gt;\★</span>は処理されます。</p>
 [HTML:delete]
 <p>文章中は処理されます。</p>
 
@@ -410,4 +410,3 @@ aaa&lt;/&gt;aaa
 <p>&lt;あ&gt;</p>
 [HTML:delete]
 <p>&lt;あ&gt;</p>
-
