@@ -271,6 +271,9 @@ paragraphs are emitted without a placeholder blank line. If the marked
 paragraph is the only content of a list item, the structural empty `<li></li>`
 remains. If source inline HTML opens in that paragraph and closes outside it,
 paragraph deletion fails closed instead of orphaning the external close tag.
+Paragraph deletion and paragraph classes apply only to actual paragraphs.
+Headings and `renderInline(...)` keep their content, including normal escape,
+ruby, and figure-reference processing.
 
 Non-delete line and paragraph modes wrap the complete parsed inline range, so
 nested links, emphasis, and code spans remain inside balanced comment markup.
@@ -432,7 +435,7 @@ Recommended editor workflow:
 - Paragraph types are resolved from the actual paragraph start even when a requested window or its context starts mid-paragraph.
 - Use `shouldFullAnalyze(changeCount, totalLines)` to decide when to fallback to full-document `analyzeLines(...)`.
 - Keep final HTML output on `markdown-it + plugin` (not analyzer output).
-- Results from `normalizeOptions(...)` and `createRuntimePlan(...)` are frozen. Pass a fresh option object when behavior changes so precedence and `inlineProfileMask` cannot drift after normalization.
+- Results from `normalizeOptions(...)` and `createRuntimePlan(...)` are frozen. You can pass the same normalized options to the renderer and `createRuntimePlan(...)`. Use a fresh option object when behavior changes.
 - Treat `inlineRanges` and `lineModeRange` returned by `analyzeLines(...)` and
   `analyzeLineWindow(...)` as read-only. Cached range arrays and range objects
   are frozen so duplicate lines and later incremental analyses cannot be
@@ -507,10 +510,11 @@ Output:
 
 ### markdown-it Compatibility
 
-- Tested with `markdown-it` 14.3.0 and 15.0.0.
-- Ruby and comment conversion run as core transforms and may rewrite `text` tokens to `html_inline`; figure references are emitted by inline preparse.
+- Tested with `markdown-it` 14.3.0, 15.0.0, and 15.1.1.
+- Inline preparse handles paired comments and automatic figure references. The final core pass handles ruby, line and paragraph comments, and manual figure references. It may rewrite `text` tokens to `html_inline`.
 - If another plugin expects raw `text` only, run that plugin earlier or support `html_inline`.
-- Designed to coexist with `text_join` / `cjk_breaks` by forcing conversion at the tail of core processing.
+- With `@peaceroad/markdown-it-cjk-breaks-mod` in either plugin order, `starCommentLine` and `percentCommentLine` follow the original editor lines even when the rendered text joins them. For example, deleting the first line of `★備考\n本文です。` leaves `<p>本文です。</p>`. Decoration wraps only `★備考` and preserves CJK spacing.
+- Line mode tracks soft breaks that become empty text or whitespace, including half-width and full-width punctuation spacing. If a plugin merges the lines into one token or replaces a break with unrecognized text, the original boundaries may be lost. In that case line decoration and deletion are skipped for the affected inline block.
 - Install this plugin once per `markdown-it` instance. Use a fresh instance for a different option set.
 
 ## Install

@@ -3,4 +3,4 @@
 ★コメント
 続き
 [HTML]
-<p>日本語★コメント続き</p>
+<p>日本語<span class="star-comment">★コメント</span>続き</p>

@@ -1,13 +1,15 @@
 import {
+  STAR_CHAR,
   STAR_CHAR_CODE,
   PERCENT_CHAR_CODE,
+  PERCENT_MARKER,
   RUBY_MARK_CHAR,
   normalizeOptions,
   createRuntimePlan,
   toText,
-  createBackslashLookup,
-  createRubyRegExp,
-  collectRubyWrapperPairsInLowerText,
+  countBackslashesBefore,
+  findInlineCommentClose,
+  scanRuby,
   lineStartsWithStar,
   lineStartsWithPercent,
   isEscapedStar,
@@ -22,10 +24,9 @@ import {
 const DEFAULT_CACHE_SIZE_LIMIT = 4096
 const DEFAULT_FULL_ANALYZE_THRESHOLD_LINES = 100
 const DEFAULT_FULL_ANALYZE_THRESHOLD_RATIO = 0.02
-const NEVER_ESCAPED = () => false
 const DEFAULT_RUNTIME = createRuntimePlan({})
-const RUBY_REGEXP = createRubyRegExp()
-const CACHED_LINE_ANALYSIS = Symbol('cachedLineAnalysis')
+const CACHED_LINE_SOURCE = Symbol('cachedLineSource')
+const CACHED_LINE_PROFILE = Symbol('cachedLineProfile')
 const EMPTY_INLINE_RANGES = Object.freeze([])
 
 const clampInt = (value, min, max, fallback) => {
@@ -75,36 +76,8 @@ const getReusableLineCache = (prevState, inlineProfileMask) => {
   return new Map()
 }
 
-const setCacheEntry = (lineCache, key, value, cacheLimit) => {
-  lineCache.set(key, value)
-  while (lineCache.size > cacheLimit) {
-    const oldestKey = lineCache.keys().next().value
-    if (oldestKey === undefined) break
-    lineCache.delete(oldestKey)
-  }
-}
-
-const createEmptyAnalyzeResult = (inlineProfileMask) => {
-  return {
-    lines: [],
-    state: {
-      lineCache: new Map(),
-      inlineProfileMask,
-    },
-    stats: {
-      cacheHits: 0,
-      lineCount: 0,
-      analyzedCount: 0,
-      analyzedFrom: 0,
-      analyzedTo: 0,
-    },
-  }
-}
-
-const createDisabledAnalyzeLines = (srcLines, inlineProfileMask, from = 0, to = srcLines.length) => {
+const createDisabledAnalyzeLines = (srcLines, inlineProfileMask, start, end) => {
   const lineCount = srcLines.length
-  const start = Math.max(0, from)
-  const end = Math.max(start, Math.min(lineCount, to))
   const resultCount = end - start
   const results = new Array(resultCount)
   for (let i = start; i < end; i++) {
@@ -133,343 +106,108 @@ const createDisabledAnalyzeLines = (srcLines, inlineProfileMask, from = 0, to = 
   }
 }
 
-const findNextInlineMarker = (text, from, allowStar, allowPercent, isEscapedAt) => {
-  if (!allowStar && !allowPercent) return null
-  if (allowStar && !allowPercent) {
-    let i = text.indexOf('★', from)
-    while (i !== -1) {
-      if (!isEscapedAt(i)) return { type: 'star', start: i, length: 1 }
-      i = text.indexOf('★', i + 1)
-    }
-    return null
-  }
-  if (!allowStar && allowPercent) {
-    let i = text.indexOf('%%', from)
-    while (i !== -1) {
-      if (!isEscapedAt(i)) return { type: 'percent', start: i, length: 2 }
-      i = text.indexOf('%%', i + 1)
-    }
-    return null
-  }
-  for (let i = from; i < text.length; i++) {
-    if (allowStar && text.charCodeAt(i) === STAR_CHAR_CODE && !isEscapedAt(i)) {
-      return { type: 'star', start: i, length: 1 }
-    }
-    if (
-      allowPercent
-      && i + 1 < text.length
-      && text.charCodeAt(i) === PERCENT_CHAR_CODE
-      && text.charCodeAt(i + 1) === PERCENT_CHAR_CODE
-      && !isEscapedAt(i)
-    ) {
-      return { type: 'percent', start: i, length: 2 }
-    }
-  }
-  return null
+const manualFigureEnd = (text, labelStart, width) => {
+  const label = parseFigureReferenceLabelAt(text, labelStart)
+  if (!label || !text.startsWith(width === 1 ? '*' : '**', label.end)) return -1
+  const end = label.end + width
+  return text.charCodeAt(end) === 42 ? -1 : end
 }
 
-const findMarkerClose = (text, markerType, from, isEscapedAt) => {
-  if (markerType === 'star') {
-    let i = text.indexOf('★', from)
-    while (i !== -1) {
-      if (!isEscapedAt(i)) return i
-      i = text.indexOf('★', i + 1)
-    }
-    return -1
-  }
-  let i = text.indexOf('%%', from)
-  while (i !== -1) {
-    if (!isEscapedAt(i)) return i
-    i = text.indexOf('%%', i + 1)
-  }
-  return -1
+// Use indexOf when there is only one literal to find. In mixed input a
+// single forward regex scan avoids searching every remaining suffix.
+const candidatePattern = (star, percent, auto, manual) => {
+  if (auto) return star || percent || manual ? /[★%(（*]/g : /[(（]/g
+  if (manual) return star || percent ? /[★%*]/g : '*'
+  if (star && percent) return /[★%]/g
+  return star ? STAR_CHAR : PERCENT_MARKER
 }
 
-const mergeSortedRanges = (left, right) => {
-  if (!left.length) return right
-  if (!right.length) return left
-  let i = 0
-  let j = 0
-  const merged = new Array(left.length + right.length)
-  let out = 0
-  while (i < left.length && j < right.length) {
-    const a = left[i]
-    const b = right[j]
-    if (a.start < b.start || (a.start === b.start && a.end <= b.end)) {
-      merged[out++] = a
-      i++
-    } else {
-      merged[out++] = b
-      j++
-    }
-  }
-  while (i < left.length) merged[out++] = left[i++]
-  while (j < right.length) merged[out++] = right[j++]
-  return merged
+const nextCandidate = (text, from, pattern) => {
+  if (typeof pattern === 'string') return text.indexOf(pattern, from)
+  pattern.lastIndex = from
+  return pattern.test(text) ? pattern.lastIndex - 1 : -1
 }
 
-const scanFigureReferenceRanges = (text, isEscapedAt, excludedRanges) => {
+// Neither figure-label grammar contains a comment delimiter or a nested
+// figure. A successful match owns its whole range, just as in preparse.
+const scanMarkersAndFigures = (text, star, percent, auto, manual) => {
   const ranges = []
+  // Candidates advance monotonically. Count only adjacent runs instead
+  // of allocating an index for every character in a long editor line.
+  const lookup = text.indexOf('\\') === -1 ? null : (pos) => countBackslashesBefore(text, pos)
+  const pattern = candidatePattern(star, percent, auto, manual)
   let cursor = 0
-  let excludedIdx = 0
   while (cursor < text.length) {
-    let start = cursor
-    while (start < text.length) {
-      const code = text.charCodeAt(start)
-      if (code === 40 || code === 0xFF08) break
-      start++
-    }
-    if (start >= text.length) break
-    if (isEscapedAt(start)) {
-      cursor = start + 1
-      continue
-    }
-    const match = parseFigureReferenceAt(text, start)
-    if (!match) {
-      cursor = start + 1
-      continue
-    }
-    while (excludedIdx < excludedRanges.length && excludedRanges[excludedIdx].end <= match.start) {
-      excludedIdx++
-    }
-    if (
-      excludedIdx < excludedRanges.length
-      && excludedRanges[excludedIdx].start < match.end
-    ) {
-      cursor = match.end
-      continue
-    }
-    ranges.push({
-      type: 'figure-reference',
-      start: match.start,
-      end: match.end,
-      text: text.slice(match.start, match.end),
-    })
-    cursor = match.end
-  }
-  return ranges
-}
-
-const scanManualFigureReferenceRanges = (text, isEscapedAt, excludedRanges) => {
-  const ranges = []
-  let cursor = 0
-  let excludedIdx = 0
-  while (cursor < text.length) {
-    const start = text.indexOf('*', cursor)
+    const start = nextCandidate(text, cursor, pattern)
     if (start === -1) break
-    if ((start > 0 && text.charCodeAt(start - 1) === 42) || isEscapedAt(start)) {
-      cursor = start + 1
+    // An escaped %% can overlap the next candidate in a run of three.
+    cursor = start + 1
+    const code = text.charCodeAt(start)
+    const escaped = lookup && (lookup(start) & 1)
+    let type = 'figure-reference'
+    let end
+    if (code === 42) {
+      while (cursor < text.length && text.charCodeAt(cursor) === 42) cursor++
+      const width = cursor - start
+      if (!manual || escaped || width > 2) continue
+      end = manualFigureEnd(text, cursor, width)
+      if (end === -1) continue
+    } else if (escaped) {
       continue
+    } else if (code === STAR_CHAR_CODE || code === PERCENT_CHAR_CODE) {
+      const isStar = code === STAR_CHAR_CODE
+      if (isStar && !star) continue
+      if (!isStar && (!percent || text.charCodeAt(start + 1) !== PERCENT_CHAR_CODE)) continue
+      const marker = isStar ? STAR_CHAR : PERCENT_MARKER
+      cursor = start + marker.length
+      const close = findInlineCommentClose(text, marker, cursor, text.length, lookup)
+      if (close === -1) continue
+      type = isStar ? 'star' : 'percent'
+      end = close + marker.length
+    } else {
+      if (!auto) continue
+      const figure = parseFigureReferenceAt(text, start)
+      if (!figure) continue
+      end = figure.end
     }
-    let markerLength = 1
-    while (start + markerLength < text.length && text.charCodeAt(start + markerLength) === 42) {
-      markerLength++
-    }
-    if (markerLength > 2) {
-      cursor = start + markerLength
-      continue
-    }
-    const label = parseFigureReferenceLabelAt(text, start + markerLength)
-    if (!label) {
-      cursor = start + markerLength
-      continue
-    }
-    const closeStart = label.end
-    const end = closeStart + markerLength
-    if (
-      end > text.length
-      || text.charCodeAt(closeStart) !== 42
-      || (markerLength === 2 && text.charCodeAt(closeStart + 1) !== 42)
-      || (end < text.length && text.charCodeAt(end) === 42)
-    ) {
-      cursor = start + markerLength
-      continue
-    }
-    while (excludedIdx < excludedRanges.length && excludedRanges[excludedIdx].end <= start) {
-      excludedIdx++
-    }
-    if (excludedIdx < excludedRanges.length && excludedRanges[excludedIdx].start < end) {
-      cursor = end
-      continue
-    }
-    ranges.push({
-      type: 'figure-reference',
-      start,
-      end,
-      text: text.slice(start, end),
-    })
+    ranges.push({ type, start, end, text: text.slice(start, end) })
     cursor = end
   }
   return ranges
 }
 
-const scanRubyRegExpRanges = (text, start, end, out) => {
-  if (start >= end) return
-  const rubyMarkPos = text.indexOf(RUBY_MARK_CHAR, start)
-  if (rubyMarkPos === -1 || rubyMarkPos >= end) return
-  RUBY_REGEXP.lastIndex = start
-  let match
-  while ((match = RUBY_REGEXP.exec(text)) !== null) {
-    const full = match[0]
-    const absStart = match.index
-    if (absStart >= end) break
-    const absEnd = absStart + full.length
-    if (absEnd > end) continue
-    out.push({
-      type: 'ruby',
-      start: absStart,
-      end: absEnd,
-      text: full,
-    })
-  }
-}
-
-const scanRubyRangesInSegment = (text, start, end, out) => {
-  if (start >= end) return
-  const firstHtmlStart = text.indexOf('<', start)
-  if (firstHtmlStart === -1 || firstHtmlStart >= end) {
-    scanRubyRegExpRanges(text, start, end, out)
-    return
-  }
-  const lower = text.toLowerCase()
-  const firstOpen = lower.indexOf('<ruby>', start)
-  if (firstOpen === -1 || firstOpen + 6 > end) {
-    scanRubyRegExpRanges(text, start, end, out)
-    return
-  }
-
-  const { openPositions, matchingCloses } = collectRubyWrapperPairsInLowerText(
-    lower,
-    firstOpen,
-    end,
-  )
-
-  let cursor = start
-  for (let i = 0; i < openPositions.length; i++) {
-    const openPos = openPositions[i]
-    if (openPos < cursor) continue
-    scanRubyRegExpRanges(text, cursor, openPos, out)
-    const closePos = matchingCloses.get(openPos)
-    if (closePos === undefined) {
-      // Match renderer behavior for an unclosed wrapper: the tag is ordinary
-      // surrounding text and strict bare shorthand inside can still match.
-      // A later complete wrapper still owns its whole range, including when
-      // that inner wrapper is malformed shorthand.
-      cursor = openPos
-      continue
+// Merge in source order while scanning, so protected ruby matches never
+// allocate a range or a text slice in the analyzer.
+const scanRubyRanges = (text, protectedRanges) => {
+  const ranges = []
+  let next = 0
+  scanRuby(text, (start, end) => {
+    while (next < protectedRanges.length && protectedRanges[next].end <= start) {
+      ranges.push(protectedRanges[next++])
     }
-
-    const wrapperEnd = closePos + 7
-    RUBY_REGEXP.lastIndex = openPos
-    const match = RUBY_REGEXP.exec(text)
-    if (
-      match
-      && match.index === openPos
-      && match.index + match[0].length === wrapperEnd
-      && match[1]
-      && match[2]
-    ) {
-      out.push({
-        type: 'ruby',
-        start: openPos,
-        end: wrapperEnd,
-        text: text.slice(openPos, wrapperEnd),
-      })
-    }
-    cursor = wrapperEnd
-  }
-  scanRubyRegExpRanges(text, cursor, end, out)
+    if (next < protectedRanges.length && protectedRanges[next].start < end) return
+    ranges.push({ type: 'ruby', start, end, text: text.slice(start, end) })
+  })
+  if (!ranges.length) return protectedRanges
+  while (next < protectedRanges.length) ranges.push(protectedRanges[next++])
+  return ranges
 }
 
 const scanInlineRanges = (text, runtime) => {
   const src = toText(text)
-  const activeRuntime = runtime || DEFAULT_RUNTIME
-  if (!src) return []
-  if (!activeRuntime.anyEnabled) return []
-  const allowStar = !!activeRuntime.starInlineEnabled
-  const allowPercent = !!activeRuntime.percentInlineEnabled
-  const allowRuby = !!activeRuntime.rubyEnabled
-  const allowFigureReferenceAuto = !!activeRuntime.figureReferenceAutoEnabled
-  const allowFigureReferenceManual = !!activeRuntime.figureReferenceManualEnabled
-  if (!allowStar && !allowPercent && !allowRuby && !allowFigureReferenceAuto && !allowFigureReferenceManual) return []
-  const hasStar = allowStar && src.indexOf('★') !== -1
-  const hasPercent = allowPercent && src.indexOf('%%') !== -1
-  const hasRuby = allowRuby && src.indexOf(RUBY_MARK_CHAR) !== -1
-  const hasFigureReferenceAuto = allowFigureReferenceAuto && hasFigureReferenceCandidate(src)
-  const hasFigureReferenceManual = allowFigureReferenceManual
-    && src.indexOf('*') !== -1
+  const active = runtime || DEFAULT_RUNTIME
+  if (!src || !active.anyEnabled) return []
+  const star = active.starInlineEnabled && src.indexOf(STAR_CHAR) !== -1
+  const percent = active.percentInlineEnabled && src.indexOf(PERCENT_MARKER) !== -1
+  const auto = active.figureReferenceAutoEnabled && hasFigureReferenceCandidate(src)
+  const manual = active.figureReferenceManualEnabled && src.indexOf('*') !== -1
     && hasFigureReferenceLabelCandidate(src)
-  if (!hasStar && !hasPercent && !hasRuby && !hasFigureReferenceAuto && !hasFigureReferenceManual) return []
-  if (!hasStar && !hasPercent && !hasFigureReferenceAuto && !hasFigureReferenceManual) {
-    const rubyOnlyRanges = []
-    scanRubyRangesInSegment(src, 0, src.length, rubyOnlyRanges)
-    return rubyOnlyRanges
-  }
-
-  const markerRanges = []
-  const backslashLookup = createBackslashLookup(src)
-  const isEscapedAt = backslashLookup
-    ? (idx) => (backslashLookup(idx) & 1) === 1
-    : NEVER_ESCAPED
-
-  let cursor = 0
-  while (cursor < src.length) {
-    const marker = findNextInlineMarker(src, cursor, hasStar, hasPercent, isEscapedAt)
-    if (!marker) break
-    const closePos = findMarkerClose(src, marker.type, marker.start + marker.length, isEscapedAt)
-    if (closePos === -1) {
-      cursor = marker.start + marker.length
-      continue
-    }
-    const end = closePos + marker.length
-    const range = {
-      type: marker.type,
-      start: marker.start,
-      end,
-      text: src.slice(marker.start, end),
-    }
-    markerRanges.push(range)
-    cursor = end
-  }
-
-  const automaticFigureReferenceRanges = hasFigureReferenceAuto
-    ? scanFigureReferenceRanges(src, isEscapedAt, markerRanges)
+  const ranges = star || percent || auto || manual
+    ? scanMarkersAndFigures(src, star, percent, auto, manual)
     : []
-  const manualFigureReferenceRanges = hasFigureReferenceManual
-    ? scanManualFigureReferenceRanges(src, isEscapedAt, markerRanges)
-    : []
-  const figureReferenceRanges = mergeSortedRanges(
-    automaticFigureReferenceRanges,
-    manualFigureReferenceRanges,
-  )
-  const protectedRanges = mergeSortedRanges(markerRanges, figureReferenceRanges)
-
-  if (!hasRuby) return protectedRanges
-  const scannedRubyRanges = []
-  scanRubyRangesInSegment(src, 0, src.length, scannedRubyRanges)
-  if (!scannedRubyRanges.length) return protectedRanges
-  if (!protectedRanges.length) return scannedRubyRanges
-
-  const rubyRanges = []
-  let protectedIdx = 0
-  for (let i = 0; i < scannedRubyRanges.length; i++) {
-    const rubyRange = scannedRubyRanges[i]
-    while (
-      protectedIdx < protectedRanges.length
-      && protectedRanges[protectedIdx].end <= rubyRange.start
-    ) {
-      protectedIdx++
-    }
-    if (
-      protectedIdx < protectedRanges.length
-      && protectedRanges[protectedIdx].start < rubyRange.end
-    ) {
-      continue
-    }
-    rubyRanges.push(rubyRange)
-  }
-  if (!rubyRanges.length) return protectedRanges
-  return mergeSortedRanges(protectedRanges, rubyRanges)
+  return active.rubyEnabled && src.indexOf(RUBY_MARK_CHAR) !== -1
+    ? scanRubyRanges(src, ranges)
+    : ranges
 }
 
 const getParagraphType = (line, runtime) => {
@@ -479,84 +217,25 @@ const getParagraphType = (line, runtime) => {
   return null
 }
 
-const analyzeLineFast = (line, runtime) => {
-  const src = toText(line)
-  const inlineRanges = scanInlineRanges(src, runtime)
-  let lineModeRange = null
-  if (runtime && src && (runtime.starLineEnabled || runtime.percentLineEnabled)) {
-    const lineStart = trimLineStartIndex(src)
-    if (lineStart < src.length) {
-      const firstCode = src.charCodeAt(lineStart)
-      if (runtime.starLineEnabled && firstCode === STAR_CHAR_CODE) {
-        lineModeRange = { type: 'star', start: lineStart, end: src.length, text: src.slice(lineStart) }
-      } else if (
-        runtime.percentLineEnabled
-        && firstCode === PERCENT_CHAR_CODE
-        && lineStart + 1 < src.length
-        && src.charCodeAt(lineStart + 1) === PERCENT_CHAR_CODE
-      ) {
-        lineModeRange = { type: 'percent', start: lineStart, end: src.length, text: src.slice(lineStart) }
-      }
-    }
-  }
-  return { inlineRanges, lineModeRange }
-}
-
 const createCachedLineAnalysis = (line, runtime) => {
-  const base = analyzeLineFast(line, runtime)
-  if (base.inlineRanges.length) {
-    for (let i = 0; i < base.inlineRanges.length; i++) {
-      Object.freeze(base.inlineRanges[i])
+  const ranges = scanInlineRanges(line, runtime)
+  for (let i = 0; i < ranges.length; i++) Object.freeze(ranges[i])
+  const inlineRanges = ranges.length ? Object.freeze(ranges) : EMPTY_INLINE_RANGES
+  let lineModeRange = null
+  if (line && (runtime.starLineEnabled || runtime.percentLineEnabled)) {
+    const start = trimLineStartIndex(line)
+    let type = null
+    if (runtime.starLineEnabled && line.charCodeAt(start) === STAR_CHAR_CODE) {
+      type = 'star'
+    } else if (runtime.percentLineEnabled && line.startsWith('%%', start)) {
+      type = 'percent'
     }
-    Object.freeze(base.inlineRanges)
-  } else {
-    base.inlineRanges = EMPTY_INLINE_RANGES
+    if (type) lineModeRange = Object.freeze({ type, start, end: line.length, text: line.slice(start) })
   }
-  if (base.lineModeRange) Object.freeze(base.lineModeRange)
-  Object.defineProperty(base, CACHED_LINE_ANALYSIS, { value: line })
+  const base = { inlineRanges, lineModeRange, [CACHED_LINE_PROFILE]: runtime.inlineProfileMask }
+  // Keep the source brand non-enumerable so a shallow copy cannot inherit it.
+  Object.defineProperty(base, CACHED_LINE_SOURCE, { value: line })
   return Object.freeze(base)
-}
-
-const getCachedLineAnalysis = (lineCache, key) => {
-  const cached = lineCache.get(key)
-  if (cached && cached[CACHED_LINE_ANALYSIS] === key) {
-    // Reinsert hits below to keep the Map's insertion order as the LRU order.
-    lineCache.delete(key)
-    return cached
-  }
-  if (cached !== undefined) lineCache.delete(key)
-  return null
-}
-
-const fillParagraphTypes = (allLines, windowLines, blankFlags, runtime, from, to, paragraphTypes) => {
-  let blockStart = from
-  while (blockStart < to) {
-    while (blockStart < to && blankFlags[blockStart - from]) blockStart++
-    if (blockStart >= to) break
-
-    let blockEnd = blockStart + 1
-    while (blockEnd < to && !blankFlags[blockEnd - from]) blockEnd++
-
-    // A window may start in the middle of a paragraph when boundary expansion
-    // is disabled or when context lines reach into the preceding paragraph.
-    // Resolve the actual first line before classifying the visible slice.
-    let paragraphStart = blockStart
-    if (blockStart === from) {
-      while (paragraphStart > 0 && !isBlankLine(toText(allLines[paragraphStart - 1]))) {
-        paragraphStart--
-      }
-    }
-    const firstLine = paragraphStart < from
-      ? toText(allLines[paragraphStart])
-      : windowLines[paragraphStart - from]
-    const paragraphType = getParagraphType(firstLine, runtime)
-    if (paragraphType) {
-      for (let i = blockStart; i < blockEnd; i++) {
-        paragraphTypes[i - from] = paragraphType
-      }
-    }
-    blockStart = blockEnd
-  }
 }
 
 const normalizeLineWindow = (lineCount, fromLine, toLine) => {
@@ -593,136 +272,94 @@ const shouldFullAnalyze = (changeCount, totalLines, option) => {
   return (changed / total) >= thresholdRatio
 }
 
-const analyzeLines = (lines, runtime, prevState = null) => {
-  const activeRuntime = runtime || DEFAULT_RUNTIME
-  const srcLines = Array.isArray(lines) ? lines.map(toText) : []
-  const lineCount = srcLines.length
-  if (!lineCount) return createEmptyAnalyzeResult(activeRuntime.inlineProfileMask)
-  if (!activeRuntime.anyEnabled) {
-    return createDisabledAnalyzeLines(srcLines, activeRuntime.inlineProfileMask)
+const analyzeRange = (lines, runtime, from, to, prevState, cacheLimit) => {
+  const { inlineProfileMask } = runtime
+  if (!lines.length || !runtime.anyEnabled) {
+    return createDisabledAnalyzeLines(lines, inlineProfileMask, from, to)
   }
-  const cacheLimit = DEFAULT_CACHE_SIZE_LIMIT
-  const lineCache = getReusableLineCache(prevState, activeRuntime.inlineProfileMask)
-  const results = new Array(lineCount)
-  const detectParagraphs = activeRuntime.starParagraphEnabled || activeRuntime.percentParagraphEnabled
-  let paragraphTypes = null
+
+  const lineCache = getReusableLineCache(prevState, inlineProfileMask)
+  const results = new Array(to - from)
+  const detectParagraphs = runtime.starParagraphEnabled || runtime.percentParagraphEnabled
+  let paragraphStart = true
+  let paragraphType = null
   let cacheHits = 0
-
-  if (detectParagraphs) {
-    paragraphTypes = new Array(lineCount)
-    const blankFlags = new Array(lineCount)
-    for (let i = 0; i < lineCount; i++) {
-      blankFlags[i] = isBlankLine(srcLines[i])
-    }
-    // Paragraph detection: first non-empty line in each blank-line separated block.
-    fillParagraphTypes(srcLines, srcLines, blankFlags, activeRuntime, 0, lineCount, paragraphTypes)
-  }
-
-  for (let i = 0; i < lineCount; i++) {
-    const line = srcLines[i]
-    const key = line
-    let base = getCachedLineAnalysis(lineCache, key)
-    if (base) {
-      cacheHits++
-    } else {
-      base = createCachedLineAnalysis(line, activeRuntime)
-    }
-    setCacheEntry(lineCache, key, base, cacheLimit)
-    results[i] = {
-      index: i,
-      text: line,
-      inlineRanges: base.inlineRanges,
-      lineModeRange: base.lineModeRange,
-      paragraphType: paragraphTypes ? (paragraphTypes[i] || null) : null,
-    }
-  }
-
-  return {
-    lines: results,
-    state: {
-      lineCache,
-      inlineProfileMask: activeRuntime.inlineProfileMask,
-    },
-    stats: {
-      cacheHits,
-      lineCount,
-      analyzedCount: lineCount,
-      analyzedFrom: 0,
-      analyzedTo: lineCount,
-    },
-  }
-}
-
-const analyzeLineWindow = (lines, runtime, fromLine, toLine, prevState = null, option) => {
-  const activeRuntime = runtime || DEFAULT_RUNTIME
-  const srcLines = Array.isArray(lines) ? lines : []
-  if (!srcLines.length) return createEmptyAnalyzeResult(activeRuntime.inlineProfileMask)
-  const lineCount = srcLines.length
-  const initialWindow = normalizeLineWindow(lineCount, fromLine, toLine)
-  const expandedWindow = option && option.expandToParagraphBoundaries === false
-    ? initialWindow
-    : expandToParagraphBoundaries(srcLines, initialWindow.fromLine, initialWindow.toLine)
-  const contextLines = clampInt(option && option.contextLines, 0, lineCount, 0)
-  const from = Math.max(0, expandedWindow.fromLine - contextLines)
-  const to = Math.min(lineCount, expandedWindow.toLine + contextLines)
-  if (!activeRuntime.anyEnabled) {
-    return createDisabledAnalyzeLines(srcLines, activeRuntime.inlineProfileMask, from, to)
-  }
-
-  const cacheLimit = resolveCacheLimit(option)
-  const lineCache = getReusableLineCache(prevState, activeRuntime.inlineProfileMask)
-  const windowLength = Math.max(0, to - from)
-  const results = new Array(windowLength)
-  const detectParagraphs = activeRuntime.starParagraphEnabled || activeRuntime.percentParagraphEnabled
-  let paragraphTypes = null
-  const windowLines = new Array(windowLength)
-  const blankFlags = detectParagraphs ? new Array(windowLength) : null
-  let cacheHits = 0
-
-  for (let i = 0; i < windowLength; i++) {
-    const line = toText(srcLines[from + i])
-    windowLines[i] = line
-    if (blankFlags) blankFlags[i] = isBlankLine(line)
-  }
-
-  if (blankFlags) {
-    paragraphTypes = new Array(windowLength)
-    fillParagraphTypes(srcLines, windowLines, blankFlags, activeRuntime, from, to, paragraphTypes)
-  }
+  let oldestKeys = null
 
   for (let i = from; i < to; i++) {
-    const line = windowLines[i - from]
-    const key = line
-    let base = getCachedLineAnalysis(lineCache, key)
-    if (base) {
+    const line = toText(lines[i])
+    if (detectParagraphs) {
+      if (isBlankLine(line)) {
+        paragraphStart = true
+        paragraphType = null
+      } else if (paragraphStart) {
+        // Only the first visible block may start outside the window.
+        let first = line
+        if (i === from) {
+          for (let j = from - 1; j >= 0; j--) {
+            const previous = toText(lines[j])
+            if (isBlankLine(previous)) break
+            first = previous
+          }
+        }
+        paragraphType = getParagraphType(first, runtime)
+        paragraphStart = false
+      }
+    }
+
+    const cached = lineCache.get(line)
+    let base
+    if (cached && cached[CACHED_LINE_SOURCE] === line && cached[CACHED_LINE_PROFILE] === inlineProfileMask) {
+      base = cached
       cacheHits++
     } else {
-      base = createCachedLineAnalysis(line, activeRuntime)
+      base = createCachedLineAnalysis(line, runtime)
     }
-    setCacheEntry(lineCache, key, base, cacheLimit)
+    // Refresh insertion order on hits and on invalid external entries.
+    if (cached !== undefined) lineCache.delete(line)
+    lineCache.set(line, base)
+    // Map iterators follow insertions and skip removed keys. Reuse one
+    // cursor per call instead of restarting at the first slot per eviction.
+    while (lineCache.size > cacheLimit) {
+      if (!oldestKeys) oldestKeys = lineCache.keys()
+      lineCache.delete(oldestKeys.next().value)
+    }
     results[i - from] = {
       index: i,
       text: line,
       inlineRanges: base.inlineRanges,
       lineModeRange: base.lineModeRange,
-      paragraphType: paragraphTypes ? (paragraphTypes[i - from] || null) : null,
+      paragraphType,
     }
   }
 
   return {
     lines: results,
-    state: {
-      lineCache,
-      inlineProfileMask: activeRuntime.inlineProfileMask,
-    },
+    state: { lineCache, inlineProfileMask },
     stats: {
       cacheHits,
-      lineCount,
-      analyzedCount: Math.max(0, to - from),
+      lineCount: lines.length,
+      analyzedCount: to - from,
       analyzedFrom: from,
       analyzedTo: to,
     },
   }
+}
+
+const analyzeLines = (lines, runtime, prevState = null) => {
+  const src = Array.isArray(lines) ? lines : []
+  return analyzeRange(src, runtime || DEFAULT_RUNTIME, 0, src.length, prevState, DEFAULT_CACHE_SIZE_LIMIT)
+}
+
+const analyzeLineWindow = (lines, runtime, fromLine, toLine, prevState = null, option) => {
+  const src = Array.isArray(lines) ? lines : []
+  const window = option && option.expandToParagraphBoundaries === false
+    ? normalizeLineWindow(src.length, fromLine, toLine)
+    : expandToParagraphBoundaries(src, fromLine, toLine)
+  const context = clampInt(option && option.contextLines, 0, src.length, 0)
+  const from = Math.max(0, window.fromLine - context)
+  const to = Math.min(src.length, window.toLine + context)
+  return analyzeRange(src, runtime || DEFAULT_RUNTIME, from, to, prevState, resolveCacheLimit(option))
 }
 
 export {

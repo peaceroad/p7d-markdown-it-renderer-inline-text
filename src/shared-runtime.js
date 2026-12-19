@@ -9,15 +9,22 @@ export const DEFAULT_PERCENT_CLASS = 'percent-comment'
 export const DEFAULT_FIGURE_REFERENCE_CLASS = 'f-ref'
 export const DEFAULT_FIGURE_REFERENCE_TAG = 'span'
 const FIGURE_REFERENCE_TAGS = new Set(['span', 'b', 'i'])
-const RUBY_BASE_CONTENT = '[\\p{sc=Han}0-9A-Za-z.\\-_]+'
-const RUBY_BASE_FALLBACK_CONTENT = '[\\u3400-\\u4DBF\\u4E00-\\u9FFF\\uF900-\\uFAFF0-9A-Za-z.\\-_]+'
-// An explicit <ruby> wrapper is the author-controlled boundary, so its base
-// may contain kana and spaces. Bare shorthand stays deliberately strict.
-const RUBY_WRAPPED_FIELD_CONTENT = '[^<>《》\\uFDD4\\uFDD5]+'
-const RUBY_REGEXP_CONTENT = '(?:<ruby>(' + RUBY_WRAPPED_FIELD_CONTENT + ')《(' + RUBY_WRAPPED_FIELD_CONTENT + ')》<\\/ruby>|(' + RUBY_BASE_CONTENT + ')《([^》]+?)》)'
-const RUBY_REGEXP_FALLBACK_CONTENT = '(?:<ruby>(' + RUBY_WRAPPED_FIELD_CONTENT + ')《(' + RUBY_WRAPPED_FIELD_CONTENT + ')》<\\/ruby>|(' + RUBY_BASE_FALLBACK_CONTENT + ')《([^》]+?)》)'
+// Begin only at the start of a base run. Retrying from every Han character
+// after a failed match makes long words and incomplete readings quadratic.
+const createRubyBasePattern = (chars, flags) => new RegExp(
+  '(?:^|[^' + chars + '])([' + chars + ']+)《', flags,
+)
+const RUBY_BASE_OPEN = (() => {
+  try {
+    return createRubyBasePattern('\\p{sc=Han}0-9A-Za-z._-', 'giu')
+  } catch {
+    return createRubyBasePattern('\\u3400-\\u4DBF\\u4E00-\\u9FFF\\uF900-\\uFAFF0-9A-Za-z._-', 'gi')
+  }
+})()
+const RUBY_TAG = /<\/?ruby>/gi
+const RUBY_FIELDS = /^([^<>《》\uFDD4\uFDD5]+)《([^<>《》\uFDD4\uFDD5]+)》$/
 const BACKSLASH_TABLE_MIN_LENGTH = 256
-const NORMALIZED_OPTIONS = Symbol('normalizedOptions')
+const NORMALIZED_OPTIONS = new WeakSet()
 
 export const toText = (value) => {
   if (typeof value === 'string') return value
@@ -25,48 +32,64 @@ export const toText = (value) => {
   return String(value)
 }
 
-export const isValidExplicitRubyField = (value) => {
-  if (typeof value !== 'string' || !value) return false
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i)
-    if (
-      code === 60 || code === 62 // < >
-      || code === 0x300A || code === 0x300B // 《 》
-      || code === 0xFDD4 || code === 0xFDD5 // reserved masked < >
-    ) {
-      return false
-    }
+export const matchExplicitRuby = (content) => RUBY_FIELDS.exec(content)
+
+const scanBareRuby = (text, from, to, visit) => {
+  if (to - from < 4) return
+  const segment = text.slice(from, to)
+  RUBY_BASE_OPEN.lastIndex = 0
+  let match
+  while ((match = RUBY_BASE_OPEN.exec(segment)) !== null) {
+    const readingStart = RUBY_BASE_OPEN.lastIndex
+    const close = segment.indexOf('》', readingStart)
+    if (close === -1) break
+    // Leave the closing bracket as the left boundary for an adjacent base.
+    RUBY_BASE_OPEN.lastIndex = close
+    if (close === readingStart) continue
+    const base = match[1]
+    visit(from + readingStart - 1 - base.length, from + close + 1,
+      base, segment.slice(readingStart, close))
   }
-  return true
 }
 
-export const collectRubyWrapperPairsInLowerText = (lowerText, start = 0, max = lowerText.length) => {
-  const openPositions = []
-  const matchingCloses = new Map()
-  if (typeof lowerText !== 'string' || start < 0 || start >= max) {
-    return { openPositions, matchingCloses }
-  }
-  const limit = Math.min(lowerText.length, max)
-  const openStack = []
-  let cursor = start
-  while (cursor < limit) {
-    const nextOpen = lowerText.indexOf('<ruby>', cursor)
-    const nextClose = lowerText.indexOf('</ruby>', cursor)
-    const hasOpen = nextOpen !== -1 && nextOpen + 6 <= limit
-    const hasClose = nextClose !== -1 && nextClose + 7 <= limit
-    if (!hasOpen && !hasClose) break
-    if (hasOpen && (!hasClose || nextOpen < nextClose)) {
-      openStack.push(nextOpen)
-      openPositions.push(nextOpen)
-      cursor = nextOpen + 6
-      continue
+// Store positions in the original string. Lowercasing the whole input can
+// change its length, and repeated searches for missing closes rescan suffixes.
+const collectRubyWrappers = (text) => {
+  const pairs = []
+  const stack = []
+  RUBY_TAG.lastIndex = 0
+  let match
+  while ((match = RUBY_TAG.exec(text)) !== null) {
+    if (match[0].length === 6) {
+      stack.push(pairs.length)
+      pairs.push(match.index, -1)
+    } else if (stack.length) {
+      pairs[stack.pop() + 1] = match.index
     }
-    if (openStack.length) {
-      matchingCloses.set(openStack.pop(), nextClose)
-    }
-    cursor = nextClose + 7
   }
-  return { openPositions, matchingCloses }
+  return pairs
+}
+
+export const scanRuby = (text, visit) => {
+  let cursor = 0
+  if (text.indexOf('<') !== -1) {
+    const pairs = collectRubyWrappers(text)
+    for (let i = 0; i < pairs.length; i += 2) {
+      const open = pairs[i]
+      const close = pairs[i + 1]
+      if (open < cursor) continue
+      scanBareRuby(text, cursor, open, visit)
+      if (close === -1) {
+        cursor = open
+        continue
+      }
+      // A complete wrapper owns malformed and nested contents as well.
+      const fields = matchExplicitRuby(text.slice(open + 6, close))
+      cursor = close + 7
+      if (fields) visit(open, cursor, fields[1], fields[2])
+    }
+  }
+  scanBareRuby(text, cursor, text.length, visit)
 }
 
 const normalizeClassString = (value, fallbackClass) => {
@@ -321,12 +344,14 @@ export const createBackslashLookup = (text) => {
   return (idx) => run[idx]
 }
 
-export const createRubyRegExp = () => {
-  try {
-    return new RegExp(RUBY_REGEXP_CONTENT, 'ugi')
-  } catch {
-    return new RegExp(RUBY_REGEXP_FALLBACK_CONTENT, 'gi')
+export const findInlineCommentClose = (src, marker, from, max, lookup) => {
+  const limit = max - marker.length
+  let pos = src.indexOf(marker, from)
+  while (pos !== -1 && pos <= limit) {
+    if (!lookup || !(lookup(pos) & 1)) return pos
+    pos = src.indexOf(marker, pos + 1)
   }
+  return -1
 }
 
 export const isEscapedStar = (text, index) => {
@@ -361,6 +386,7 @@ export const lineStartsWithPercent = (line) => {
 }
 
 export const normalizeOptions = (option = {}) => {
+  if (NORMALIZED_OPTIONS.has(option)) return option
   const rawOption = option && typeof option === 'object' ? option : {}
   const hasFigureReferenceAuto = Object.prototype.hasOwnProperty.call(rawOption, 'figureReferenceAuto')
   const hasFigureReferenceManual = Object.prototype.hasOwnProperty.call(rawOption, 'figureReferenceManual')
@@ -404,16 +430,12 @@ export const normalizeOptions = (option = {}) => {
   opt.figureReferenceTag = normalizeFigureReferenceTag(opt.figureReferenceTag)
   opt.figureReferenceManualTagFromMarker = !!opt.figureReferenceManualTagFromMarker
   opt.figureReferenceClass = normalizeClassString(opt.figureReferenceClass, DEFAULT_FIGURE_REFERENCE_CLASS)
-  Object.defineProperty(opt, NORMALIZED_OPTIONS, { value: true })
+  NORMALIZED_OPTIONS.add(opt)
   return Object.freeze(opt)
 }
 
 export const createRuntimePlan = (option = {}) => {
-  // `createRuntimePlan` is public through the analyzer subpath. Do not trust the
-  // string-keyed internal hint on caller-owned objects. The module-private
-  // symbol and frozen result keep normalized options idempotent without
-  // exposing a bypass or allowing precedence to drift after normalization.
-  const opt = option && option[NORMALIZED_OPTIONS] ? option : normalizeOptions(option)
+  const opt = normalizeOptions(option)
   const rubyEnabled = !!opt.ruby
   const starEnabled = !!opt.starComment
   const percentEnabled = !!opt.percentComment

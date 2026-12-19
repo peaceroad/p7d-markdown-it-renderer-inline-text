@@ -15,6 +15,73 @@ import {
 } from '../src/analyzer.js'
 
 export const runAnalyzerAssertions = ({ mdit, mdRendererInlineText }) => {
+  // Keep ranges in source order. Figures and ruby inside comments belong
+  // to the comment, and a figure inside a reading takes priority over ruby.
+  {
+    const runtime = createRuntimePlan({
+      ruby: true, starComment: true, percentComment: true, figureReference: true,
+    })
+    const src = '語《ご》 ★（図1） 字《じ》 **図2**★ （図3） %%**図4**%% 漢《**図5**》 末《まつ》'
+    const expected = [
+      ['ruby', '語《ご》'], ['star', '★（図1） 字《じ》 **図2**★'],
+      ['figure-reference', '（図3）'], ['percent', '%%**図4**%%'],
+      ['figure-reference', '**図5**'], ['ruby', '末《まつ》'],
+    ]
+    assert.deepStrictEqual(scanInlineRanges(src, runtime), expected.map(([type, text]) => {
+      const start = src.indexOf(text)
+      return { type, text, start, end: start + text.length }
+    }))
+    // An escaped percent pair overlaps the next pair. Asterisk runs,
+    // including escaped and triple runs, must be consumed together.
+    assert.deepStrictEqual(
+      scanInlineRanges('\\%%%注%% \\**図1** ***図2*** *図3*', runtime).map((r) => r.text),
+      ['%%注%%', '*図3*'],
+    )
+    const tail = '文'.repeat(4096) + '\\★除外 （図1） %%有効%%'
+    assert.deepStrictEqual(scanInlineRanges(tail, runtime).map((r) => r.text), ['（図1）', '%%有効%%'])
+  }
+
+  // A disabled paragraph class normalizes to an empty string. Normalizing
+  // that snapshot again must preserve the choice of an inner span.
+  {
+    const options = normalizeOptions({
+      starComment: true, starCommentParagraph: true,
+      percentComment: true, percentCommentParagraph: true,
+    })
+    assert.deepStrictEqual(normalizeOptions(options), options)
+    assert.strictEqual(
+      mdit().use(mdRendererInlineText, options).render('★注記\n\n%%注記'),
+      '<p><span class="star-comment">★注記</span></p>\n'
+        + '<p><span class="percent-comment">%%注記</span></p>\n',
+    )
+  }
+
+  // Case folding U+0130 expands it to two UTF-16 units. Wrapper offsets
+  // must refer to the original input in the renderer and the analyzer.
+  {
+    const runtime = createRuntimePlan({ ruby: true })
+    const md = mdit().use(mdRendererInlineText, { ruby: true })
+    const wrapper = '<RuBy>食べる《たべる》</RuBy>'
+    const src = 'İ' + wrapper + '語《ご》'
+    assert.deepStrictEqual(scanInlineRanges(src, runtime), [
+      { type: 'ruby', start: 1, end: 1 + wrapper.length, text: wrapper },
+      { type: 'ruby', start: 1 + wrapper.length, end: src.length, text: '語《ご》' },
+    ])
+    assert.strictEqual(
+      md.renderInline(src),
+      'İ<ruby>食べる<rp>《</rp><rt>たべる</rt><rp>》</rp></ruby>'
+        + '<ruby>語<rp>《</rp><rt>ご</rt><rp>》</rp></ruby>',
+    )
+    const malformed = 'İ<ruby>漢字《かんじ》余分</ruby>'
+    assert.strictEqual(md.renderInline(malformed), malformed)
+    assert.deepStrictEqual(scanInlineRanges(malformed, runtime), [])
+    const long = '漢'.repeat(16384) + '《未完'
+    assert.strictEqual(md.renderInline(long), long)
+    assert.deepStrictEqual(scanInlineRanges(long, runtime), [])
+    const tail = '<ruby>通常</ruby>'.repeat(1024) + '𠀋《よみ》'
+    assert.deepStrictEqual(scanInlineRanges(tail, runtime).map((r) => r.text), ['𠀋《よみ》'])
+  }
+
   {
     const normalized = normalizeOptions({
       starComment: true,
@@ -426,6 +493,15 @@ export const runAnalyzerAssertions = ({ mdit, mdRendererInlineText }) => {
     // A caller can replace or move entries in the exposed Map, but unbranded
     // and wrong-source values are rejected instead of being returned.
     const branded = first.state.lineCache.get('前★注★後')
+    const other = analyzeLines(['前★注★後'], createRuntimePlan({ ruby: true }))
+    other.state.lineCache.set('前★注★後', branded)
+    const differentProfile = analyzeLines(['前★注★後'], createRuntimePlan({ ruby: true }), other.state)
+    assert.strictEqual(differentProfile.stats.cacheHits, 0)
+    assert.deepStrictEqual(differentProfile.lines[0].inlineRanges, [])
+    first.state.lineCache.set('前★注★後', { ...branded, inlineRanges: [] })
+    const copied = analyzeLines(['前★注★後'], runtime, first.state)
+    assert.strictEqual(copied.stats.cacheHits, 0)
+    assert.strictEqual(copied.lines[0].inlineRanges[0].type, 'star')
     first.state.lineCache.set('別の行', branded)
     const moved = analyzeLines(['別の行'], runtime, first.state)
     assert.strictEqual(moved.stats.cacheHits, 0)
@@ -438,6 +514,20 @@ export const runAnalyzerAssertions = ({ mdit, mdRendererInlineText }) => {
       second.lines[0].inlineRanges.map((range) => range.type),
       ['star'],
     )
+  }
+
+  // A sequence of evictions and hits must retain the latest keys in order,
+  // including when a later window shrinks the same cache.
+  {
+    const runtime = createRuntimePlan({ ruby: true })
+    const lines = ['A', 'B', 'C', 'A', 'D', 'A', 'E', 'F', 'E']
+    const first = analyzeLineWindow(lines, runtime, 0, lines.length, null, { cacheLimit: 3 })
+    assert.strictEqual(first.stats.cacheHits, 3)
+    assert.deepStrictEqual([...first.state.lineCache.keys()], ['A', 'F', 'E'])
+    const next = analyzeLineWindow(['F', 'G', 'H', 'G'], runtime, 0, 4, first.state, { cacheLimit: 2 })
+    assert.strictEqual(next.state.lineCache, first.state.lineCache)
+    assert.strictEqual(next.stats.cacheHits, 2)
+    assert.deepStrictEqual([...next.state.lineCache.keys()], ['H', 'G'])
   }
 
   {

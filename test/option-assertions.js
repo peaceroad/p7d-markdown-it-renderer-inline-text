@@ -1,4 +1,5 @@
 import assert from 'assert'
+import { runCjkLineAssertions } from './cjk-line-assertions.js'
 
 export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, strongJa, mdRendererInlineText }) => {
   // Lock the host contracts used by this plugin. markdown-it 15 reference
@@ -27,6 +28,22 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
       percentComment: true,
     }).render(src)
     assert.strictEqual(actual, expected)
+  }
+
+  // A long run skipped by the marker rule belongs to markdown-it. A
+  // following independent run must still honor parity, also in link labels.
+  for (const html of [false, true]) {
+    const md = mdit({ html }).use(mdRendererInlineText, { starComment: true, percentComment: true })
+    const slashes = '\\'.repeat(4096)
+    const prefix = mdit({ html }).renderInline(slashes + 'a')
+    assert.strictEqual(
+      md.renderInline(slashes + 'a\\\\★注★'),
+      prefix + '\\<span class="star-comment">★注★</span>',
+    )
+    assert.strictEqual(
+      md.renderInline('[' + slashes + 'a\\%%注%%](x)'),
+      '<a href="x">' + prefix + '%%注%%</a>',
+    )
   }
 
   // Core/inline anchors remain available across markdown-it built-in presets.
@@ -804,6 +821,23 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     }
   }
 
+  // Several interleaved escapes in a joined text token retain their
+  // positions after a long prefix and a length-changing ruby conversion.
+  for (const html of [false, true]) {
+    const md = mdit({ html }).use(mdRendererInlineText, {
+      ruby: true, starComment: true, percentComment: true,
+    })
+    const prefix = '本文'.repeat(2048) + ' '
+    assert.strictEqual(
+      md.renderInline(prefix + '語《ご》\\★注\\%%記\\★後\\%%末'),
+      prefix + '<ruby>語<rp>《</rp><rt>ご</rt><rp>》</rp></ruby>★注%%記★後%%末',
+    )
+    assert.strictEqual(
+      md.renderInline('%%' + prefix + '\\%%記\\\\%%末'),
+      '<span class="percent-comment">%%' + prefix + '%%記\\%%</span>末',
+    )
+  }
+
   // html:true with markdown-it-strong-ja: marker-priority output should stay stable
   {
     const mdStrongJaFirst = mdit({ html: true })
@@ -847,21 +881,7 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     assert.strictEqual(markerStrongLast.renderInline('**図1** *Figure A*'), '<b class="f-ref">図1</b> <i class="f-ref">Figure A</i>')
   }
 
-  // The core order guard supports cjk-breaks on either side of this plugin.
-  {
-    const option = {
-      ruby: true,
-      starComment: true,
-      starCommentLine: true,
-      percentComment: true,
-      percentCommentLine: true,
-      figureReference: true,
-    }
-    const src = '★注記です。\n通常です。（図A.1）'
-    const pluginFirst = mdit().use(mdRendererInlineText, option).use(cjkBreaks, { either: true })
-    const cjkFirst = mdit().use(cjkBreaks, { either: true }).use(mdRendererInlineText, option)
-    assert.strictEqual(pluginFirst.render(src), cjkFirst.render(src))
-  }
+  runCjkLineAssertions({ mdit, cjkBreaks, strongJa, mdRendererInlineText })
 
   // delete options should stay independent between star and percent modes
   {
@@ -1266,6 +1286,23 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     )
   }
 
+  // Only a real paragraph can be removed by paragraph_wrapper_adjust. An
+  // inline fragment or heading must still run ruby, figure and escape handling.
+  for (const html of [false, true]) {
+    const md = mdit({ html }).use(mdRendererInlineText, {
+      starComment: true, starCommentParagraph: true, starCommentDelete: true,
+      percentComment: true, percentCommentParagraph: true, percentCommentDelete: true,
+      ruby: true, figureReferenceManual: true,
+    })
+    for (const marker of ['★', '%%']) {
+      const src = marker + '見出し 漢字《かんじ》 **図2** \\' + marker + '末尾'
+      const expected = marker + '見出し <ruby>漢字<rp>《</rp><rt>かんじ</rt><rp>》</rp></ruby>'
+        + ' <span class="f-ref">図2</span> ' + marker + '末尾'
+      assert.strictEqual(md.renderInline(src), expected)
+      assert.strictEqual(md.render('# ' + src + '\n\n' + src + '\n\n本文'), '<h1>' + expected + '</h1>\n<p>本文</p>\n')
+    }
+  }
+
   // The guarded late transform treats live inline children as authoritative.
   // Earlier core rules may replace them without updating inline.content or src.
   {
@@ -1312,6 +1349,19 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
       inline.children = [text]
     })
     assert.strictEqual(mdIgnoredLine.render('visible source'), '<p>★injected★</p>\n')
+
+    // A late block rule can declare ignored source lines after break capture.
+    const mdIgnoredMap = mdit().use(mdRendererInlineText, {
+      starComment: true, starCommentLine: true, starCommentDelete: true,
+    })
+    mdIgnoredMap.core.ruler.push('add_math_map_for_test', (state) => {
+      const math = new state.Token('math_block', 'math', 0)
+      math.block = true
+      math.map = [1, 2]
+      math.hidden = true
+      state.tokens.push(math)
+    })
+    assert.strictEqual(mdIgnoredMap.render('★delete\n★math\n本文'), '<p>★math\n本文</p>\n')
   }
 
   // Paragraph delete removes only the marked paragraph. Other paragraphs in
@@ -1421,6 +1471,20 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     assert.strictEqual(
       mdPercentParagraphClassCustom.render('%%Soup stock will be prepared from 7am.'),
       '<p class="service-note">%%Soup stock will be prepared from 7am.</p>\n',
+    )
+  }
+
+  // The paragraph class belongs to the original leading marker even when
+  // ruby conversion changes that text token and line mode wraps another.
+  {
+    const md = mdit().use(mdRendererInlineText, {
+      ruby: true, starComment: true, starCommentParagraph: true, starCommentParagraphClass: 'note',
+      percentComment: true, percentCommentLine: true, percentClass: 'review',
+    })
+    assert.strictEqual(
+      md.render('★語《ご》\n%%追記\n本文\n\n\\★公開'),
+      '<p class="note">★<ruby>語<rp>《</rp><rt>ご</rt><rp>》</rp></ruby>\n'
+        + '<span class="review">%%追記</span>\n本文</p>\n<p>★公開</p>\n',
     )
   }
 
