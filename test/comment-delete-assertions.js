@@ -32,21 +32,22 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
   const lines = { ...star, ...percent, starCommentLine: true, percentCommentLine: true }
   const create = (options, commentDeleteDiagnostics = true, html = true) =>
     mdit({ html }).use(mdRendererInlineText, { ...options, commentDeleteDiagnostics })
-  const code = '★`非公開\n情報`注記\n本文'
+  // Only the host parser can recognize an encoded marker. Keep testing
+  // the guarded late path and its public error contract with this input.
+  const code = '&#9733;`非公開\n情報`注記\n本文'
   const codeHtml = '<p>★<code>非公開 情報</code>注記\n本文</p>\n'
   const codeIssue = issue('star', 'line', 'unreliable-line-boundary', [0, 3])
 
-  // An entity can render a newline, but cannot replace the physical one
-  // hidden by a code span or turn the middle of a line into a comment.
+  // A decoded newline never introduces a physical comment line.
   for (const marker of ['★', '%%']) {
     const name = marker === '★' ? 'star' : 'percent'
     const preview = create(lines)
     const strict = create(lines, 'strict')
     const env = {}
     const src = marker + '`非公開\n本文`\n末尾&#10;'
-    assert.equal(preview.render(src, env), '<p>' + marker + '<code>非公開 本文</code>\n末尾\n</p>\n')
-    assert.deepEqual(env.rendererInlineTextDiagnostics, [issue(name, 'line', 'unreliable-line-boundary', [0, 3])])
-    assert.throws(() => strict.render(src), CommentDeleteError)
+    assert.equal(preview.render(src, env), '<p>本文`\n末尾\n</p>\n')
+    assert.deepEqual(env.rendererInlineTextDiagnostics, [])
+    assert.equal(strict.render(src), '<p>本文`\n末尾\n</p>\n')
     assert.equal(strict.render(marker + '非公開\n前&#xA;' + marker + '公開'), '<p>前\n' + marker + '公開</p>\n')
     const entity = name === 'star' ? '&#9733;' : '&#37;&#37;'
     assert.equal(strict.render(marker + '非公開\n一\n\n' + entity + '非公開\n二'), '<p>一</p>\n<p>二</p>\n')
@@ -73,15 +74,18 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
       assert.equal(decorate.renderInline(note + '$x$\n本文'),
         '<span class="' + name + '-comment">' + note + mathML + '</span>' + (cjk ? '' : '\n') + '本文')
 
-      // Even when the number of output newlines happens to match the
-      // source, the lines inside a single formula cannot be edited.
+      // Neither formatted output nor hidden source newlines affect deletion.
       for (const formula of ['$x+\ny$', '$x+\ny+\nz$']) {
         const src = note + '\n本文 ' + formula
-        const end = src.split('\n').length
-        assert.equal(preview.render(src, env), '<p>' + note + (cjk ? '' : '\n') + '本文 ' + mathML + '</p>\n')
-        assert.deepEqual(env.rendererInlineTextDiagnostics, [issue(name, 'line', 'unreliable-line-boundary', [0, end])])
-        assert.throws(() => strict.render(src), CommentDeleteError)
+        assert.equal(preview.render(src, env), '<p>本文 ' + mathML + '</p>\n')
+        assert.deepEqual(env.rendererInlineTextDiagnostics, [])
+        assert.equal(strict.render(src), '<p>本文 ' + mathML + '</p>\n')
+        const encoded = name === 'star' ? '&#9733;' : '&#37;&#37;'
+        assert.throws(() => strict.render(encoded + '非公開\n本文 ' + formula), CommentDeleteError)
       }
+      assert.equal(strict.render(note + ' $x+\ny$\n本文'), '<p>y$' + (cjk ? '' : '\n') + '本文</p>\n')
+      assert.equal(strict.render('本文 $x+\n' + note + '\ny$'), '<p>本文 ' + mathML + '</p>\n')
+      assert.equal(strict.render('本文 $' + note + '$'), '<p>本文 ' + mathML + '</p>\n')
     }
   }
 
@@ -111,7 +115,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
     assert.deepEqual(first, [codeIssue])
     assert.equal(md.render('★削除\n本文  \n%%削除', env), '<p>本文</p>\n')
     assert.deepEqual(env.rendererInlineTextDiagnostics, [])
-    const blocks = md.parse('前文\n★削除\n\n' + code + '\n%%追記', env)
+    const blocks = md.parse('前文\n★削除\n\n' + code + '\n&#37;&#37;追記', env)
     for (const block of blocks) {
       if (block.type === 'inline') assert.equal(block[DELETE_EVIDENCE], undefined)
     }
@@ -123,20 +127,21 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
     for (const src of [
       '文中★公開\n文中%%公開\n`a\nb`',
       '\\★公開\n\\%%公開\n`a\nb`',
-      'あ`a\n★公開\n%%公開`',
+      'あ`a\n★削除\n%%削除`',
       'あ`a\nb`\n[★公開](url)\n**%%公開**',
       '~~~\n★code\n%%code\n~~~',
     ]) {
       strict.render(src, env)
       assert.deepEqual(env.rendererInlineTextDiagnostics, [])
     }
-    assert.equal(strict.render('★[非公開\n本文](url)'), '<p><a href="url">本文</a></p>\n')
+    assert.equal(strict.render('★[非公開\n本文](url)'), '<p>本文](url)</p>\n')
   }
 
   // Opaque tokens prevent editing only their own logical line.
-  const tag = '%%<span\nclass="note">非公開</span>'
+  const tag = '&#37;&#37;<span\nclass="note">非公開</span>'
   const env = {}
-  assert.equal(create(lines).render(tag + '\n本文\n★削除', env), '<p>' + tag + '\n本文</p>\n')
+  assert.equal(create(lines).render(tag + '\n本文\n★削除', env),
+    '<p>%%<span\nclass="note">非公開</span>\n本文</p>\n')
   assert.deepEqual(env.rendererInlineTextDiagnostics, [
     issue('percent', 'line', 'opaque-multiline-token', [0, 4]),
   ])
@@ -175,7 +180,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
     repeated.core.ruler.push('remove_map', (state) => {
       for (const token of state.tokens) if (token.type === 'inline') token.map = null
     })
-    repeated.render('★a\n★b\n`c\nd`\n\n' + code, env)
+    repeated.render('&#9733;a\n&#9733;b\n`c\nd`\n\n' + code, env)
     const noMap = issue('star', 'line', 'unreliable-line-boundary', null)
     assert.deepEqual(env.rendererInlineTextDiagnostics, [noMap, noMap])
   }
@@ -240,18 +245,20 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
       assert.equal(md.render('前文\n★' + text + '\n本文', env), '<p>前文\n本文</p>\n')
       assert.deepEqual(env.rendererInlineTextDiagnostics, [])
     }
-    // Line deletion preserves a tag pair spanning both removed lines.
-    assert.equal(md.render('前文\n★%%<b>非公開\n★続き%%本文</b>\n本文'), '<p>前文<b></b>\n本文</p>\n')
+    // A deleted opener or closer never reaches the inline pair scanner.
+    assert.equal(md.render('前文\n★%%<b>非公開\n★続き%%本文</b>\n本文'), '<p>前文\n本文</p>\n')
     assert.equal(md.render('★' + rejected + '\n%%<b>削除</b>%%'), '')
     assert.equal(md.render('★' + rejected + '\n本文%%削除%%'), '<p>本文</p>\n')
-    // Both delimiters can disappear while the interior remains visible.
-    assert.throws(() => md.render('★%%<b>始\n非公開\n★終%%</b>'), CommentDeleteError)
-    for (const text of ['★' + rejected + '\n' + rejected, '★%%<b>非公開\n続き%%本文</b>']) {
-      assert.throws(() => md.render(text, env), CommentDeleteError)
-      assert.deepEqual(env.rendererInlineTextDiagnostics, [
-        issue('percent', 'inline', 'unsafe-inline-html', [0, 2]),
-      ])
-    }
+    assert.equal(md.render('★%%<b>始\n本文\n★終%%</b>'), '<p>本文</p>\n')
+    // With decoded line markers the pair has already been parsed. Only
+    // complete coverage of its interior can suppress a rejection.
+    assert.equal(md.render('前文\n&#9733;%%<b>非公開\n&#9733;続き%%本文</b>\n本文'), '<p>前文<b></b>\n本文</p>\n')
+    assert.throws(() => md.render('&#9733;%%<b>始\n非公開\n&#9733;終%%</b>'), CommentDeleteError)
+    assert.equal(md.render('★%%<b>非公開\n続き%%本文</b>'), '<p>続き%%本文</b></p>\n')
+    assert.throws(() => md.render('★' + rejected + '\n' + rejected, env), CommentDeleteError)
+    assert.deepEqual(env.rendererInlineTextDiagnostics, [
+      issue('percent', 'inline', 'unsafe-inline-html', [0, 2]),
+    ])
   }
   {
     const md = create(lines)
@@ -262,7 +269,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
       math.hidden = true
       state.tokens.push(math)
     })
-    md.render('★除外\n%%非公開\n`a\nb`', env)
+    md.render('&#9733;除外\n&#37;&#37;非公開\n`a\nb`', env)
     assert.deepEqual(env.rendererInlineTextDiagnostics, [
       issue('percent', 'line', 'unreliable-line-boundary', [0, 4]),
     ])
@@ -272,11 +279,12 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
   // marker, and a later plugin can remove one or both original markers.
   {
     const md = create(lines)
-    for (const src of ['★先頭\n&#37;&#37;次', '&#9733;先頭\n%%次']) {
-      assert.equal(md.render(src + '\n`a\nb`', env), '<p>★先頭\n%%次\n<code>a b</code></p>\n')
+    for (const [src, marker] of [['★先頭\n&#37;&#37;次', '%%'], ['&#9733;先頭\n%%次', '★']]) {
+      const star = marker === '★'
+      const kept = star ? '★先頭' : '%%次'
+      assert.equal(md.render(src + '\n`a\nb`', env), '<p>' + kept + '\n<code>a b</code></p>\n')
       assert.deepEqual(env.rendererInlineTextDiagnostics, [
-        issue('star', 'line', 'unreliable-line-boundary', [0, 4]),
-        issue('percent', 'line', 'unreliable-line-boundary', [0, 4]),
+        issue(star ? 'star' : 'percent', 'line', 'unreliable-line-boundary', [0, 4]),
       ])
     }
     md.core.ruler.push('replace_markers', (state) => {
@@ -284,7 +292,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
       children[0].content = '先頭'
       children[2].content = '%%追加'
     })
-    md.render('★削除済み\n次\n`a\nb`', env)
+    md.render('&#9733;削除済み\n次\n`a\nb`', env)
     assert.deepEqual(env.rendererInlineTextDiagnostics, [
       issue('percent', 'line', 'unreliable-line-boundary', [0, 4]),
     ])
@@ -300,7 +308,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
       state.tokens.push(math)
     })
     for (const br of ['\n', '  \n', '\\\n']) {
-      const src = '前`a\nb`' + br + '★3行目'
+      const src = '前`a\nb`' + br + '&#9733;3行目'
       if (ignored === 1) {
         assert.throws(() => md.render(src, env), CommentDeleteError)
         assert.deepEqual(env.rendererInlineTextDiagnostics, [codeIssue])
@@ -353,10 +361,10 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
       block.children = [text]
     })
     const entity = name === 'star' ? '&#9733;' : '&#37;&#37;'
-    for (const symbol of [marker, entity]) {
-      assert.throws(() => merged.render('本文\n' + symbol + '非公開', env), CommentDeleteError)
-      assert.deepEqual(env.rendererInlineTextDiagnostics, [issue(name, 'line', 'unreliable-line-boundary', [0, 2])])
-    }
+    assert.equal(merged.render('本文\n' + marker + '非公開', env), '<p>本文</p>\n')
+    assert.deepEqual(env.rendererInlineTextDiagnostics, [])
+    assert.throws(() => merged.render('本文\n' + entity + '非公開', env), CommentDeleteError)
+    assert.deepEqual(env.rendererInlineTextDiagnostics, [issue(name, 'line', 'unreliable-line-boundary', [0, 2])])
     assert.equal(merged.render('本文\n\\' + marker + '公開'), '<p>本文' + marker + '公開</p>\n')
   }
 
@@ -372,31 +380,23 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
     for (const [spacing, space] of [['half', ' '], ['full', '　']]) {
       const md = withCjk(spacing, true)
       const strict = withCjk(spacing, 'strict')
-      // A hidden break elsewhere disables the edit. CJK's own spacing
-      // before the marker must not hide that marker from diagnostics.
       const src = '本文！\n★非公開\n`前\n後`'
-      assert.equal(md.render(src, env), '<p>本文！' + space + '★非公開<code>前 後</code></p>\n')
-      assert.deepEqual(env.rendererInlineTextDiagnostics, [
-        issue('star', 'line', 'unreliable-line-boundary', [0, 4]),
-      ])
-      assert.throws(() => strict.render(src), CommentDeleteError)
-      assert.equal(strict.render('本文！\n★非公開\n本文'), '<p>本文！本文</p>\n')
-      const joined = '前文！\n★非公開&amp;\n'
-      assert.equal(strict.render(joined + '本文', env), '<p>前文！本文</p>\n')
+      const kept = '<p>本文！' + space + '<code>前 後</code></p>\n'
+      assert.equal(md.render(src, env), kept)
       assert.deepEqual(env.rendererInlineTextDiagnostics, [])
-      assert.throws(() => strict.render(joined + '`前\n後`', env), CommentDeleteError)
-      assert.deepEqual(env.rendererInlineTextDiagnostics, [
-        issue('star', 'line', 'unreliable-line-boundary', [0, 4]),
-      ])
+      assert.equal(strict.render(src), kept)
+      assert.equal(strict.render('本文！\n★非公開\n本文'), '<p>本文！' + space + '本文</p>\n')
+      const joined = '前文！\n★非公開&amp;\n'
+      assert.equal(strict.render(joined + '本文', env), '<p>前文！' + space + '本文</p>\n')
+      assert.deepEqual(env.rendererInlineTextDiagnostics, [])
+      assert.equal(strict.render(joined + '`前\n後`', env), '<p>前文！' + space + '<code>前 後</code></p>\n')
       strict.render('本文！\n\\★公開\n`前\n後`', env)
       assert.deepEqual(env.rendererInlineTextDiagnostics, [])
     }
     for (const spacing of ['|', '★', '%%']) {
       const strict = withCjk(spacing, 'strict')
-      assert.throws(() => strict.render('前文！\n★非公開&amp;\n本文', env), CommentDeleteError)
-      assert.deepEqual(env.rendererInlineTextDiagnostics, [
-        issue('star', 'line', 'unreliable-line-boundary', [0, 3]),
-      ])
+      assert.equal(strict.render('前文！\n★非公開&amp;\n本文', env), '<p>前文！' + spacing + '本文</p>\n')
+      assert.deepEqual(env.rendererInlineTextDiagnostics, [])
       assert.equal(strict.render('文中★公開！\n☆本文'), '<p>文中★公開！' + spacing + '☆本文</p>\n')
     }
     // Refreshing the successor after text_join must not trust a new break
@@ -406,7 +406,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
       const block = state.tokens.find((t) => t.type === 'inline')
       block.children[1] = new state.Token('softbreak', 'br', 0)
     })
-    assert.throws(() => replaced.render('前文！\n★非公開&amp;\n本文', env), CommentDeleteError)
+    assert.throws(() => replaced.render('前文！\n&#9733;非公開&amp;\n本文', env), CommentDeleteError)
     assert.deepEqual(env.rendererInlineTextDiagnostics, [
       issue('star', 'line', 'unreliable-line-boundary', [0, 3]),
     ])
@@ -435,7 +435,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
       merged.content = block.children.map((t) => t.content).join('')
       block.children = [merged]
     })
-    assert.throws(() => md.render('本文\n%%非公開', env), CommentDeleteError)
+    assert.throws(() => md.render('本文\n&#37;&#37;非公開', env), CommentDeleteError)
     assert.deepEqual(env.rendererInlineTextDiagnostics, [
       issue('percent', 'line', 'unreliable-line-boundary', [0, 2]),
     ])

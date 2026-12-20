@@ -30,11 +30,11 @@ export const runCjkLineAssertions = ({ mdit, cjkBreaks, strongJa, mdRendererInli
     const env = {}
     assert.strictEqual(remove.render('★非公開\n本文です。', env), '<p>本文です。</p>\n')
     const source = '前文！\n★非公開 a@example.com\n%%追記&amp;\n本文'
-    assert.strictEqual(remove.renderInline(source, env), '前文！本文')
+    assert.strictEqual(remove.renderInline(source, env), '前文！　本文')
     assert.deepStrictEqual(env.rendererInlineTextDiagnostics, [])
     // A decoded LF can become a new softbreak during CJK normalization.
     assert.strictEqual(remove.renderInline('★秘密\nabc&#10;★公開'), 'abc\n★公開')
-    assert.throws(() => remove.render('★秘密`前\n後`\nabc&#10;★公開'), { code: 'ERR_COMMENT_DELETE_SKIPPED' })
+    assert.strictEqual(remove.render('★秘密`前\n後`\nabc&#10;★公開'), '<p>後`\nabc\n★公開</p>\n')
     assert.throws(() => remove.render('&#9733;秘密`前\n後`abc&#10;&#9733;公開'), { code: 'ERR_COMMENT_DELETE_SKIPPED' })
     assert.strictEqual(create(both).renderInline('前文！\n★**注記**\n本文'),
       '前文！　<span class="star-comment">★<strong>注記</strong></span>本文')
@@ -48,11 +48,11 @@ export const runCjkLineAssertions = ({ mdit, cjkBreaks, strongJa, mdRendererInli
     // Never use an inserted non-space separator to authorize deletion.
     const custom = create(strict, '%%')
     assert.strictEqual(custom.renderInline('文中★公開！\n☆本文'), '文中★公開！%%☆本文')
-    assert.throws(() => custom.render(source, env), { code: 'ERR_COMMENT_DELETE_SKIPPED' })
-    assert.deepStrictEqual(env.rendererInlineTextDiagnostics.map(d => d.marker), ['star'])
+    assert.strictEqual(custom.render(source, env), '<p>前文！%%本文</p>\n')
+    assert.deepStrictEqual(env.rendererInlineTextDiagnostics, [])
 
-    // A cloned break has lost its identity. Preserve the public HTML and
-    // report the surviving marker even when the containing block was copied.
+    // Copies after inline parsing cannot bring back a deleted line.
+    // Decoded markers still require a traceable boundary.
     const copy = (state) => {
       const clone = t => Object.assign(new state.Token(), t)
       state.tokens = state.tokens.map(clone)
@@ -64,9 +64,11 @@ export const runCjkLineAssertions = ({ mdit, cjkBreaks, strongJa, mdRendererInli
     preview.core.ruler.after('text_join', 'copy_blocks', copy)
     remove.core.ruler.after('text_join', 'copy_blocks', copy)
     const cloned = '前文！\n★非公開\n本文'
-    assert.strictEqual(preview.render(cloned, env), '<p>前文！　★非公開本文</p>\n')
-    assert.deepStrictEqual(env.rendererInlineTextDiagnostics.map(d => d.reason), ['unreliable-line-boundary'])
-    assert.throws(() => remove.render(cloned), { code: 'ERR_COMMENT_DELETE_SKIPPED' })
+    assert.strictEqual(preview.render(cloned, env), '<p>前文！　本文</p>\n')
+    assert.deepStrictEqual(env.rendererInlineTextDiagnostics, [])
+    assert.strictEqual(remove.render(cloned), '<p>前文！　本文</p>\n')
+    const decoded = '前文！\n&#9733;非公開\n本文'
+    assert.throws(() => remove.render(decoded), { code: 'ERR_COMMENT_DELETE_SKIPPED' })
   }
 
   for (const cjkFirst of [true, false]) {
@@ -136,7 +138,7 @@ export const runCjkLineAssertions = ({ mdit, cjkBreaks, strongJa, mdRendererInli
       )
       assert.strictEqual(
         create(removeBoth, cjkOptions, { withStrong: true }).render(strongSource),
-        '<p>本文' + afterStrong + '続き</p>\n',
+        '<p>本文続き</p>\n',
       )
     }
 
@@ -165,7 +167,7 @@ export const runCjkLineAssertions = ({ mdit, cjkBreaks, strongJa, mdRendererInli
           decorate.render(input),
           '<p>前文！' + space + '<span class="star-comment">' + rendered + '</span>本文</p>\n',
         )
-        assert.strictEqual(remove.render(input), '<p>前文！本文</p>\n')
+        assert.strictEqual(remove.render(input), '<p>前文！' + space + '本文</p>\n')
       }
       assert.strictEqual(remove.render('★注記！\n☆本文&amp;'), '<p>☆本文&amp;</p>\n')
     }
@@ -243,16 +245,16 @@ export const runCjkLineAssertions = ({ mdit, cjkBreaks, strongJa, mdRendererInli
     assert.strictEqual(remove.render('★備考\n\\★公開\n本文'), '<p>★公開本文</p>\n')
     assert.strictEqual(
       remove.render('★[内部\n本文](https://example.com)'),
-      '<p><a href="https://example.com">本文</a></p>\n',
+      '<p>本文](https://example.com)</p>\n',
     )
 
-    // Code hides a newline, while a raw tag carries an opaque but countable one.
+    // Decoration needs safe token boundaries. Source deletion runs before
+    // code or HTML can consume any part of the following line.
     const code = '★`前\n後`注記\n本文'
-    for (const md of [decorate, remove]) {
-      assert.strictEqual(md.render(code), '<p>★<code>前 後</code>注記本文</p>\n')
-    }
+    assert.strictEqual(decorate.render(code), '<p>★<code>前 後</code>注記本文</p>\n')
+    assert.strictEqual(remove.render(code), '<p>後`注記本文</p>\n')
     const tag = '★<span\nclass="note">注</span>です'
-    assert.strictEqual(remove.render(tag + '\n本文\n%%追記'), '<p>' + tag + '本文</p>\n')
+    assert.strictEqual(remove.render(tag + '\n本文\n%%追記'), '<p>class=&quot;note&quot;&gt;注</span>です本文</p>\n')
     assert.strictEqual(
       decorate.render(tag + '\n本文\n%%追記'),
       '<p>' + tag + '本文<span class="percent-comment">%%追記</span></p>\n',
@@ -267,5 +269,6 @@ export const runCjkLineAssertions = ({ mdit, cjkBreaks, strongJa, mdRendererInli
     const inline = state.tokens.find((token) => token.type === 'inline')
     inline.children[1] = new state.Token('text', 'br', 0)
   })
-  assert.strictEqual(md.render('★備考\n本文'), '<p>★備考本文</p>\n')
+  assert.strictEqual(md.render('★備考\n本文'), '<p>本文</p>\n')
+  assert.strictEqual(md.render('&#9733;備考\n本文'), '<p>★備考本文</p>\n')
 }

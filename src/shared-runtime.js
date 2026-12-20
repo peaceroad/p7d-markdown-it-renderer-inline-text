@@ -325,21 +325,20 @@ export const countBackslashesBefore = (text, index) => {
 }
 
 export const createBackslashLookup = (text) => {
-  if (!text || text.indexOf('\\') === -1) return null
-  if (text.length < BACKSLASH_TABLE_MIN_LENGTH) {
+  const first = text ? text.indexOf('\\') : -1
+  if (first === -1) return null
+  // A short cluster of escapes stays cheap to count directly, even in a
+  // long paragraph. Only build a table if the slashes span a wider range.
+  if (text.length - first < BACKSLASH_TABLE_MIN_LENGTH
+    || text.indexOf('\\', first + BACKSLASH_TABLE_MIN_LENGTH - 1) === -1) {
     return (idx) => countBackslashesBefore(text, idx)
   }
   const run = text.length > 0xFFFF
     ? new Uint32Array(text.length + 1)
     : new Uint16Array(text.length + 1)
-  let streak = 0
-  for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) === 92) {
-      streak++
-    } else {
-      streak = 0
-    }
-    run[i + 1] = streak
+  // Typed arrays start at zero. Only a backslash extends a preceding run.
+  for (let i = first; i < text.length; i++) {
+    if (text.charCodeAt(i) === 92) run[i + 1] = run[i] + 1
   }
   return (idx) => run[idx]
 }
@@ -363,8 +362,7 @@ export const isEscapedPercent = (text, index) => {
   return isEscapedStar(text, index)
 }
 
-export const trimLineStartIndex = (line) => {
-  let idx = 0
+export const trimLineStartIndex = (line, idx = 0) => {
   while (idx < line.length && (line[idx] === ' ' || line[idx] === '\t')) idx++
   return idx
 }

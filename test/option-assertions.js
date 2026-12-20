@@ -852,6 +852,18 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     }
   }
 
+  // A sparse escape cluster and a long run use different lookup paths.
+  // The first unescaped closer must be the same for both marker widths.
+  const deletePairs = mdit({ html: true }).use(mdRendererInlineText, {
+    starComment: true, starCommentDelete: true, percentComment: true, percentCommentDelete: true,
+  })
+  for (const marker of ['★', '%%']) {
+    for (const run of [1, 2, 255, 256, 257, 65535, 65536]) {
+      const src = marker + '本文'.repeat(300) + '\\'.repeat(run) + marker + '続き' + marker
+      assert.strictEqual(deletePairs.renderInline(src), run % 2 ? '' : '続き' + marker)
+    }
+  }
+
   // Several interleaved escapes in a joined text token retain their
   // positions after a long prefix and a length-changing ruby conversion.
   for (const html of [false, true]) {
@@ -1002,7 +1014,7 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
 
     // When Markdown structure crosses a logical line boundary, one outer span
     // would overlap the link/emphasis/raw-HTML tags. Wrap visible leaf tokens
-    // on that line instead, and preserve structural tokens in delete mode.
+    // on that line instead. Deletion leaves the surviving Markdown to the parser.
     for (const html of [false, true]) {
       for (const [marker, className, baseOptions] of [
         ['★', 'star-comment', { starComment: true, starCommentLine: true }],
@@ -1020,7 +1032,7 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
             ...baseOptions,
             [marker === '★' ? 'starCommentDelete' : 'percentCommentDelete']: true,
           }).render(source),
-          '<p><a href="https://example.com">continued</a></p>\n',
+          '<p>continued](https://example.com)</p>\n',
         )
       }
     }
@@ -1054,7 +1066,7 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
           ...baseOptions,
           [deleteKey]: true,
         }).render(source),
-        baseline,
+        '<p>before<script>raw</p>\n',
       )
 
       const multilineTagSource = marker + '<span\nclass="note">raw</span>\ncontinued'
@@ -1068,7 +1080,7 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
           ...baseOptions,
           [deleteKey]: true,
         }).render(multilineTagSource),
-        multilineTagBaseline,
+        '<p>class=&quot;note&quot;&gt;raw</span>\ncontinued</p>\n',
       )
 
       const multilineCodeSource = marker + '`code\ncontinued`\nafter'
@@ -1082,7 +1094,7 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
           ...baseOptions,
           [deleteKey]: true,
         }).render(multilineCodeSource),
-        multilineCodeBaseline,
+        '<p>continued`\nafter</p>\n',
       )
     }
     assert.strictEqual(
@@ -1091,7 +1103,7 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
         starCommentLine: true,
         starCommentDelete: true,
       }).render('★<b>raw\n\ncontinued</b>'),
-      '<p><b></p>\n<p>continued</b></p>\n',
+      '\n<p>continued</b></p>\n',
     )
     assert.strictEqual(
       mdit().use(mdRendererInlineText, {
@@ -1158,8 +1170,7 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     )
   }
 
-  // Mixed star/percent line modes share one logical-line scan so deleting one
-  // line cannot erase the break boundary needed to classify the next line.
+  // A deleted line leaves the next marker available for deletion or decoration.
   {
     const mdBothDelete = mdit().use(mdRendererInlineText, {
       starComment: true,
@@ -1381,11 +1392,11 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     })
     assert.strictEqual(mdIgnoredLine.render('visible source'), '<p>★injected★</p>\n')
 
-    // A late block rule can declare ignored source lines after break capture.
+    // Block helpers must declare protected source lines before inline parsing.
     const mdIgnoredMap = mdit().use(mdRendererInlineText, {
       starComment: true, starCommentLine: true, starCommentDelete: true,
     })
-    mdIgnoredMap.core.ruler.push('add_math_map_for_test', (state) => {
+    mdIgnoredMap.core.ruler.before('inline', 'add_math_map_for_test', (state) => {
       const math = new state.Token('math_block', 'math', 0)
       math.block = true
       math.map = [1, 2]

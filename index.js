@@ -41,6 +41,7 @@ const JOIN_GUARD_BREAK = 'renderer_inline_break'
 const JOIN_GUARD_SPACE = 'renderer_inline_spacing'
 const COMMENT_LINE_SOFTBREAKS = Symbol('commentLineSoftbreaks')
 const COMMENT_LINE_RECHECK = Symbol('commentLineRecheck')
+const COMMENT_LINE_CUTS = Symbol('commentLineCuts')
 const PARAGRAPH_WRAPPER_ADJUST_NEEDED = Symbol('paragraphWrapperAdjustNeeded')
 const BREAK_SPACING_REGEXP = /^[^\S\r\n]+$/
 const STAR_COMMENT_OPEN_TAG = '<span class="' + DEFAULT_STAR_CLASS + '">'
@@ -84,10 +85,7 @@ const getLiteralInlineRuleContext = (md) => {
   return context
 }
 
-const createLiteralSegmentProcessor = (md) => {
-  const escapeHtml = md && md.utils && typeof md.utils.escapeHtml === 'function'
-    ? md.utils.escapeHtml
-    : fallbackEscapeHtml
+const createLiteralSegmentProcessor = (md, escapeHtml) => {
   let cachedRulerState = null
   let cachedRuleContext = null
 
@@ -305,32 +303,23 @@ const safeCoreRule = (md, id, handler) => {
   md.core.ruler.push(id, handler)
 }
 
-const ensureCoreRuleLastByName = (ruler, ruleName) => {
-  if (!ruler || !ruler.__rules__) return
+// Place the two tail rules from right to left. An already ordered pair
+// stays in place when a plugin inserts or replaces an earlier rule.
+const ensureCoreRuleOrder = (ruler) => {
   const rules = ruler.__rules__
-  const length = rules.length
-  if (!length) return
-  if (rules[length - 1] && rules[length - 1].name === ruleName) return
-  let idx = -1
-  for (let i = 0; i < length - 1; i++) {
-    if (rules[i].name === ruleName) {
-      idx = i
-      break
+  if (!rules) return
+  let end = rules.length - 1
+  for (const name of ['paragraph_wrapper_adjust', 'inline_ruler_convert']) {
+    let index = end
+    while (index >= 0 && rules[index].name !== name) index--
+    if (index < 0) continue
+    if (index !== end) {
+      const [rule] = rules.splice(index, 1)
+      rules.splice(end, 0, rule)
+      ruler.__cache__ = null
     }
+    end--
   }
-  if (idx === -1) return
-  const [rule] = rules.splice(idx, 1)
-  rules.push(rule)
-  ruler.__cache__ = null
-}
-
-const ensureCoreRuleOrder = (md) => {
-  if (!md || !md.core || !md.core.ruler) return
-  const ruler = md.core.ruler
-  // Keep conversion after text_join/cjk_breaks and later-added core rules.
-  ensureCoreRuleLastByName(ruler, 'inline_ruler_convert')
-  // Paragraph wrapper adjustments should run after conversion/deletes/line markers.
-  ensureCoreRuleLastByName(ruler, 'paragraph_wrapper_adjust')
 }
 
 const patchCoreRulerOrderGuard = (md) => {
@@ -351,8 +340,13 @@ const patchCoreRulerOrderGuard = (md) => {
             || name === 'percent_comment_line_marker' || name === 'inline_comment_leaves') args[0] = name
         }
       }
+      // Let block helpers finish preparing inline sources and protected maps.
+      if (methodName === 'before' && args[0] === 'inline'
+        && ruler.__rules__ && ruler.__rules__.some(rule => rule.name === 'comment_line_delete')) {
+        args[0] = 'comment_line_delete'
+      }
       const result = original.apply(this, args)
-      ensureCoreRuleOrder(md)
+      ensureCoreRuleOrder(ruler)
       return result
     }
   }
@@ -361,7 +355,7 @@ const patchCoreRulerOrderGuard = (md) => {
   wrapMutator('after')
   wrapMutator('before')
   wrapMutator('at')
-  ensureCoreRuleOrder(md)
+  ensureCoreRuleOrder(ruler)
 }
 
 const getRawInlineHtmlTagInfo = (token) => {
@@ -603,17 +597,13 @@ const ensureSourceBackslashLookup = (state, src) => {
   return lookup
 }
 
-const createInlinePreparseRule = (runtime, preparseProfile) => {
-  const starDeleteMode = !!preparseProfile.starDeleteMode
-  const percentDeleteMode = !!preparseProfile.percentDeleteMode
-  const percentClass = preparseProfile.percentClass || DEFAULT_PERCENT_CLASS
-  const processLiteralSegment = preparseProfile.processLiteralSegment
-  const rejectDelete = preparseProfile.rejectDelete
-  const figureReferenceTag = runtime.figureReferenceTag
-  const figureReferenceClass = runtime.figureReferenceClass
-  const starInlineEnabled = runtime.starInlineEnabled
-  const percentInlineEnabled = runtime.percentInlineEnabled
-  const figureReferenceAutoEnabled = runtime.figureReferenceAutoEnabled
+const createInlinePreparseRule = (runtime, { percentClass, processLiteralSegment, rejectDelete }) => {
+  const {
+    starInlineEnabled, percentInlineEnabled, starDeleteEnabled, percentDeleteEnabled,
+    figureReferenceAutoEnabled, figureReferenceTag, figureReferenceClass,
+  } = runtime
+  const lineDeleteStart = runtime.starLineEnabled && starDeleteEnabled ? STAR_CHAR
+    : runtime.percentLineEnabled && percentDeleteEnabled ? '%' : ''
   return (state, silent) => {
     const sourceFlags = ensureInlinePreparseSourceFlags(
       state,
@@ -699,24 +689,21 @@ const createInlinePreparseRule = (runtime, preparseProfile) => {
       return true
     }
 
-    const closePos = commentClosePos
-    const end = markerType === 1 ? closePos + 1 : closePos + 2
-    const rawSegment = src.slice(candidateStart, end)
-    const deleteMode = markerType === 1 ? starDeleteMode : percentDeleteMode
+    const marker = markerType === 1 ? STAR_CHAR : PERCENT_MARKER
+    const end = commentClosePos + marker.length
+    const deleteMode = markerType === 1 ? starDeleteEnabled : percentDeleteEnabled
     const renderSegment = !deleteMode && !silent
-    const segmentSource = renderSegment
-      ? collapseMarkerEscapes(
-          rawSegment,
-          markerType === 1 ? STAR_CHAR : PERCENT_MARKER,
-        )
-      : rawSegment
-    const segment = processLiteralSegment(segmentSource, state, renderSegment)
-    if (segment === null) {
-      // Silent link-label probes can visit the same pair speculatively.
-      if (deleteMode && !silent && rejectDelete) {
-        rejectDelete(state.tokens, markerType === 1 ? STAR_CHAR : PERCENT_MARKER, candidateStart, end)
+    // A deletion or a link-label probe only needs to validate raw HTML.
+    // Without HTML it can advance without copying the matched substring.
+    let segment
+    if (renderSegment || sourceFlags.hasInlineHtml) {
+      const raw = src.slice(candidateStart, end)
+      const value = renderSegment && getEscapesBefore ? collapseMarkerEscapes(raw, marker) : raw
+      segment = processLiteralSegment(value, state, renderSegment)
+      if (segment === null) {
+        if (deleteMode && !silent && rejectDelete) rejectDelete(state.tokens, marker, candidateStart, end)
+        return false
       }
-      return false
     }
     if (silent) {
       state.pos = end
@@ -729,13 +716,24 @@ const createInlinePreparseRule = (runtime, preparseProfile) => {
     }
     if (!deleteMode) {
       const token = state.push('html_inline', '', 0)
-      token.markup = markerType === 1 ? STAR_CHAR : PERCENT_MARKER
+      token.markup = marker
       token.meta = token.meta || {}
       token.meta.__rendererInlineGenerated = true
       if (markerType === 1) {
         token.content = STAR_COMMENT_OPEN_TAG + segment + '</span>'
       } else {
         token.content = '<span class="' + percentClass + '">' + segment + '</span>'
+      }
+    } else if (lineDeleteStart && end < max) {
+      // Removing a pair must not promote the following text to a line
+      // comment. Keep a zero-width boundary only before a possible marker.
+      const pos = trimLineStartIndex(src, end)
+      if (pos < max && (src[pos] === lineDeleteStart || src[pos] === '&')) {
+        const last = state.tokens[state.tokens.length - 1]
+        // Spaces or the first half of %% can still join the following text.
+        if (!last || isLineBreakToken(last) || (isJoinableText(last) && /^[ \t]*%?$/.test(last.content))) {
+          state.push('html_inline', '', 0)
+        }
       }
     } else if (markerType === 1 && percentInlineEnabled && state.md.options.html && end < max
       && (src[end] === '%' || src[end] === '&')) {
@@ -823,27 +821,23 @@ const leadingCommentMarker = (token, star, percent, trimIndent) => {
   return ''
 }
 
-const createIgnoredLineRangeIndex = (ranges) => {
-  return {
-    has (line) {
-      let low = 0
-      let high = (ranges.length >> 1) - 1
-      while (low <= high) {
-        const mid = (low + high) >> 1
-        const offset = mid << 1
-        const start = ranges[offset]
-        const end = ranges[offset + 1]
-        if (line < start) {
-          high = mid - 1
-        } else if (line >= end) {
-          low = mid + 1
-        } else {
-          return true
-        }
-      }
-      return false
-    },
+// Look up the last [start, value] pair at or before this line. Protected
+// intervals store an exclusive end. Deletion runs store a cumulative offset.
+const lineValue = (ranges, line) => {
+  let lo = 0
+  let hi = ranges.length >>> 1
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (ranges[mid * 2] <= line) lo = mid + 1
+    else hi = mid
   }
+  return lo ? ranges[lo * 2 - 1] : 0
+}
+
+const isIgnoredLine = (ranges, first, line, cuts) => {
+  if (!ranges || first == null) return false
+  const original = first + line + (cuts ? lineValue(cuts, line) : 0)
+  return original >= ranges[0] && original < lineValue(ranges, original)
 }
 
 const collectIgnoredCommentLines = (tokens) => {
@@ -855,7 +849,7 @@ const collectIgnoredCommentLines = (tokens) => {
     const end = token.map[1]
     if (end <= start) continue
     if (!sourceRanges) sourceRanges = []
-    sourceRanges.push([start, end])
+    sourceRanges.push(token.map)
   }
   if (!sourceRanges) return null
 
@@ -871,15 +865,69 @@ const collectIgnoredCommentLines = (tokens) => {
       ranges.push(start, end)
     }
   }
-  return createIgnoredLineRangeIndex(ranges)
+  return ranges
 }
 
 const isIgnoredCommentLineToken = (token) => {
   if (!token || !token.block || !token.map) return false
-  if (token.type === 'code_block' || token.type === 'fence') return true
+  if (token.type === 'code_block' || token.type === 'fence' || token.type === 'html_block') return true
   if (token.tag && (token.tag === 'code' || token.tag === 'math')) return true
   if (token.type && token.type.indexOf('math') !== -1) return true
   return false
+}
+
+// Only the block parser knows which source belongs to a paragraph, list
+// item, heading, etc. Filter that input before any inline rule can consume
+// a marked line or run a side effect (for example a TeX macro definition).
+const createCommentLineDelete = (star, percent) => (state) => {
+  const tokens = state.tokens
+  let ignored
+  for (let i = 0; i < tokens.length; i++) {
+    const block = tokens[i]
+    if (block.type !== 'inline' || !block.content) continue
+    const source = block.content
+    if (!(star && source.includes(STAR_CHAR)) && !(percent && source.includes(PERCENT_MARKER))) continue
+    if (isIgnoredCommentLineToken(block)) continue
+
+    const first = block.map && block.map[0]
+    let cuts
+    let kept = ''
+    let from = 0
+    let line = 0
+    for (let start = 0; start < source.length; line++) {
+      const pos = trimLineStartIndex(source, start)
+      const end = source.indexOf('\n', pos)
+      const next = end === -1 ? source.length : end + 1
+      if ((star && source.charCodeAt(pos) === STAR_CHAR_CODE)
+        || (percent && source.startsWith(PERCENT_MARKER, pos))) {
+        if (ignored === undefined && first != null) ignored = collectIgnoredCommentLines(tokens)
+        if (!isIgnoredLine(ignored, first, line)) {
+          // One entry per run, even for a long block of editorial notes.
+          if (!cuts) cuts = [line, 1]
+          else if (from === start) cuts[cuts.length - 1]++
+          else {
+            const removed = cuts[cuts.length - 1]
+            cuts.push(line - removed, removed + 1)
+          }
+          if (from < start) kept += source.slice(from, start)
+          from = next
+        }
+      }
+      start = next
+    }
+    if (!cuts) continue
+    if (from < source.length) {
+      kept += source.slice(from)
+    } else if (kept) {
+      // No following line remains. Drop the final separator and any
+      // trailing hardbreak spaces, preserving interior line endings.
+      let end = kept.length - 1
+      while (end && (kept[end - 1] === ' ' || kept[end - 1] === '\t')) end--
+      kept = kept.slice(0, end)
+    }
+    block.content = cuts[0] === 0 ? kept.slice(trimLineStartIndex(kept)) : kept
+    block[COMMENT_LINE_CUTS] = cuts
+  }
 }
 
 const isLineBreakToken = (token, softbreaks) => {
@@ -1063,10 +1111,10 @@ const hasSurvivingMarker = (tokens, marker, mode) => {
   return false
 }
 
-// Both editing and diagnostics follow the same live line scan. Original
-// positions can explain a skipped deletion but never authorize an edit.
+// Decoration and the fallback for decoded or plugin-supplied markers
+// still need the live token boundaries after inline processing.
 const markCommentLinesGlobal = (
-  block, runtime, softbreaks, opaqueBreaks, ignoredLines, report, evidence,
+  block, runtime, softbreaks, opaqueBreaks, ignoredLines, cuts, report, evidence,
 ) => {
   const tokens = block.children
   const reliable = opaqueBreaks >= 0
@@ -1107,7 +1155,7 @@ const markCommentLinesGlobal = (
       if (space && space.type === 'text' && BREAK_SPACING_REGEXP.test(space.content)) lineEnd++
       else nextShifted = true
     }
-    const ignored = firstLine !== null && ignoredLines.has(firstLine + line)
+    const ignored = isIgnoredLine(ignoredLines, firstLine, line, cuts)
     if (!ignored && (!opaqueLineBreakCount || report)) {
       const first = findFirstVisibleTokenIndex(tokens, lineStart, lineEnd)
       // A separate non-whitespace insertion can itself look like a marker.
@@ -1141,7 +1189,7 @@ const markCommentLinesGlobal = (
   // marker still occurs in the surviving text.
   if (starts && starts.size) {
     for (const entry of starts.values()) {
-      if (!entry.marker || (firstLine !== null && ignoredLines.has(firstLine + entry.line))) continue
+      if (!entry.marker || isIgnoredLine(ignoredLines, firstLine, entry.line, cuts)) continue
       report(block, entry.marker, 'line', 'unreliable-line-boundary', hasSurvivingMarker)
     }
   }
@@ -1388,7 +1436,7 @@ const ensureParagraphWrapperCore = (md) => {
         const inlineToken = tokens[i + 1]
         if (inlineToken && inlineToken.type === 'inline' && inlineToken.children) {
           const children = inlineToken.children
-          if (children.__starCommentParagraphDelete || children.__percentCommentParagraphDelete) {
+          if (children.__deleteCommentParagraph) {
             const closeIdx = findParagraphCloseIndex(tokens, i)
             if (closeIdx !== -1) {
               // Compact in place to preserve state.tokens and avoid repeated splices.
@@ -1583,8 +1631,7 @@ const prepareCommentParagraph = (state, index, children, runtime, report) => {
       if (report) report(state.tokens[index], marker, 'paragraph', 'unbalanced-paragraph')
       return ''
     }
-    if (star) children.__starCommentParagraphDelete = true
-    else children.__percentCommentParagraphDelete = true
+    children.__deleteCommentParagraph = true
   } else {
     children.__commentParagraphClass = className
   }
@@ -1619,7 +1666,15 @@ const compileInlineTokenRunner = (runtime, htmlEnabled, percentClass) => {
       // Release all parser references without changing the block's shape again.
       if (evidence) blockToken[DELETE_EVIDENCE] = undefined
       const children = blockToken.children
-      if (!children || !children.length) continue
+      const cuts = blockToken[COMMENT_LINE_CUTS]
+      if (cuts) blockToken[COMMENT_LINE_CUTS] = undefined
+      if (!children || !children.length) {
+        if (cuts && children && tokens[i - 1] && tokens[i - 1].type === 'paragraph_open') {
+          children.__hideCommentParagraph = true
+          state[PARAGRAPH_WRAPPER_ADJUST_NEEDED] = true
+        }
+        continue
+      }
       const blockContent = blockToken.content || ''
       let blockHasStar = starEnabled && blockContent.indexOf(STAR_CHAR) !== -1
       let blockHasPercent = percentEnabled && blockContent.indexOf(PERCENT_MARKER) !== -1
@@ -1681,9 +1736,11 @@ const compileInlineTokenRunner = (runtime, htmlEnabled, percentClass) => {
 
       const blockHasCommentMarker = blockHasStar || blockHasPercent
       let wrapParagraph = ''
-      if (paragraphMode && blockHasCommentMarker) {
+      // Deleting the first line cannot promote a later marker of the
+      // other kind into an instruction to delete the entire paragraph.
+      if (paragraphMode && blockHasCommentMarker && !(cuts && cuts[0] === 0)) {
         wrapParagraph = prepareCommentParagraph(state, i, children, runtime, report)
-        if (children.__starCommentParagraphDelete || children.__percentCommentParagraphDelete) continue
+        if (children.__deleteCommentParagraph) continue
       }
 
       if (htmlEnabled && !(onlyChild && onlyChild.type === 'text')) {
@@ -1700,7 +1757,7 @@ const compileInlineTokenRunner = (runtime, htmlEnabled, percentClass) => {
         if (opaqueBreaks >= 0 || reportLines) {
           if (ignoredLines === undefined && blockToken.map) ignoredLines = collectIgnoredCommentLines(tokens)
           wrapLines = markCommentLinesGlobal(
-            blockToken, runtime, softbreaks, opaqueBreaks, ignoredLines, reportLines ? report : null, evidence,
+            blockToken, runtime, softbreaks, opaqueBreaks, ignoredLines, cuts, reportLines ? report : null, evidence,
           )
         }
       }
@@ -1852,6 +1909,11 @@ function rendererInlineText (md, option = {}) {
   }
 
   if (starLineEnabled || percentLineEnabled) {
+    const deleteStar = starLineEnabled && starDeleteEnabled
+    const deletePercent = percentLineEnabled && percentDeleteEnabled
+    if (deleteStar || deletePercent) {
+      md.core.ruler.before('inline', 'comment_line_delete', createCommentLineDelete(deleteStar, deletePercent))
+    }
     ensureCommentLineCores(md, starLineEnabled, percentLineEnabled)
   }
   if ((runtime.starInlineEnabled && !starDeleteEnabled) || (runtime.percentInlineEnabled && !percentDeleteEnabled)) {
@@ -1874,11 +1936,9 @@ function rendererInlineText (md, option = {}) {
     // Preserve the existing rule name as a compatibility anchor even though
     // the shared preparse now also recognizes figure references.
     md.inline.ruler.before('text', 'star_percent_comment_preparse', createInlinePreparseRule(runtime, {
-      starDeleteMode: starDeleteEnabled,
-      percentDeleteMode: percentDeleteEnabled,
       rejectDelete,
       percentClass,
-      processLiteralSegment: inlineCommentPreparseEnabled ? createLiteralSegmentProcessor(md) : null,
+      processLiteralSegment: inlineCommentPreparseEnabled ? createLiteralSegmentProcessor(md, escapeHtml) : null,
     }))
   }
 
