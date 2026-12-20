@@ -6,6 +6,7 @@ import figureWithPCaption from '@peaceroad/markdown-it-figure-with-p-caption'
 import strongJa from '@peaceroad/markdown-it-strong-ja'
 import mdRendererInlineText from '../index.js'
 import { runOptionAssertions } from './option-assertions.js'
+import { runCommentDeleteAssertions } from './comment-delete-assertions.js'
 import { runAnalyzerAssertions } from './analyzer-assertions.js'
 import { fileURLToPath } from 'url'
 
@@ -391,6 +392,7 @@ if (totalErrors > 0) {
 }
 
 runOptionAssertions({ mdit, cjkBreaks, figureWithPCaption, strongJa, mdRendererInlineText })
+runCommentDeleteAssertions({ mdit, cjkBreaks, mdRendererInlineText })
 runAnalyzerAssertions({ mdit, mdRendererInlineText })
 
 console.log('All tests passed.')

@@ -301,6 +301,67 @@ console.log(md.render('カレーのメインは★あさり★マトンです。
 // <p>カレーのメインはマトンです。</p>
 ```
 
+### Diagnosing skipped deletions
+
+Set `commentDeleteDiagnostics` on the renderer together with a delete option.
+Choose `true` to inspect skipped deletions in a preview. Choose `'strict'` to
+stop a build before markdown-it renders a document with a known deletion
+failure. The default `false` leaves the output and the caller's `env` unchanged.
+
+```js
+import MarkdownIt from 'markdown-it'
+import rendererInlineText, { CommentDeleteError } from '@peaceroad/markdown-it-renderer-inline-text'
+
+const options = { starComment: true, starCommentLine: true, starCommentDelete: true }
+const source = '★`前\n後`注記\n本文'
+const preview = MarkdownIt().use(rendererInlineText, { ...options, commentDeleteDiagnostics: true })
+const env = {}
+preview.render(source, env) // The comment remains in this preview.
+console.log(env.rendererInlineTextDiagnostics)
+// [{ type: 'comment-delete-skipped', marker: 'star', mode: 'line',
+//    reason: 'unreliable-line-boundary', map: [0, 3] }]
+
+const build = MarkdownIt().use(rendererInlineText, { ...options, commentDeleteDiagnostics: 'strict' })
+try {
+  build.render(source)
+} catch (error) {
+  if (error instanceof CommentDeleteError) console.error(error.diagnostics)
+  throw error
+}
+```
+
+Both enabled settings replace `env.rendererInlineTextDiagnostics` with a fresh
+array on each `parse`, `parseInline`, `render` or `renderInline` call. A successful
+check returns an empty array in that field. Strict mode collects all findings
+before throwing `CommentDeleteError` with `code === 'ERR_COMMENT_DELETE_SKIPPED'`.
+The error carries the same array in `error.diagnostics` and also works without
+a caller-supplied `env`.
+
+Each entry describes one marker (`star` or `percent`) in one inline block.
+`map` is a copy of that block's markdown-it line range, with a zero-based start
+and an exclusive end, or `null` if unavailable. For `renderInline` and
+`parseInline`, markdown-it supplies a synthetic block map of `[0, 1]`.
+Multiple failures of the same kind in a block share one entry. Entries
+contain no source text, HTML, URLs or tokens. The plugin itself does no logging.
+
+- `inline` / `unsafe-inline-html` means a pair could not be removed safely, for example because an HTML element crosses its boundary.
+- `line` / `unreliable-line-boundary` means the renderer could not isolate the marked line. A multiline code span or inline formula, a merged break or text inserted at a line boundary can cause this.
+- `line` / `opaque-multiline-token` means a marked line contains a token with embedded newlines that cannot be split safely.
+- `paragraph` / `unbalanced-paragraph` means removing the marked paragraph would break the surrounding Markdown or HTML structure.
+
+The renderer checks the final inline tokens, including markers decoded from
+character references. If a plugin merges lines, the original line starts
+help identify skipped deletions. This evidence alone never authorizes a
+deletion. An unsafe inline pair fully removed by a surrounding comment line
+or paragraph needs no report.
+
+Strict mode checks deletion attempts recognized by the renderer. It cannot
+guarantee that a document contains no private text. Unmatched inline markers,
+escaped markers, code content and syntax outside the selected mode are outside
+this check. Plugins that rewrite markers or replace entire blocks can make
+the original ranges impossible to identify. The source analyzer does not
+run these checks.
+
 ### Line and Paragraph Mode
 
 Line mode example:
@@ -359,6 +420,9 @@ Output: <p class="star-comment">★本日は売り切れ次第終了です。</p
 
 - `figureReferenceClass` (default: `"f-ref"`)
   CSS class for automatic and manual references.
+
+- `commentDeleteDiagnostics` (default: `false`)
+  Use `true` to [collect skipped deletions](#diagnosing-skipped-deletions) in `env.rendererInlineTextDiagnostics` or `'strict'` to collect them and throw before rendering. An unsupported value raises a `TypeError` at installation.
 
 - `starComment` (default: `false`)
   Enable `★...★` comments.
@@ -514,7 +578,11 @@ Output:
 - Inline preparse handles paired comments and automatic figure references. The final core pass handles ruby, line and paragraph comments, and manual figure references. It may rewrite `text` tokens to `html_inline`.
 - If another plugin expects raw `text` only, run that plugin earlier or support `html_inline`.
 - With `@peaceroad/markdown-it-cjk-breaks-mod` in either plugin order, `starCommentLine` and `percentCommentLine` follow the original editor lines even when the rendered text joins them. For example, deleting the first line of `★備考\n本文です。` leaves `<p>本文です。</p>`. Decoration wraps only `★備考` and preserves CJK spacing.
+- Line comments also work when `@peaceroad/markdown-it-strong-ja` uses `coreRulesBeforePostprocess: ['cjk_breaks']`. The plugin keeps the original breaks separate while markdown-it turns URLs into links and joins adjacent text.
+- With CJK breaks 0.2.1, a decorated inline pair counts as one visible element for punctuation spacing. With `either: true` and `spaceAfterPunctuation: 'half'`, `注意！\n★注★` gets a space before the span. In `注意！★注★\n次`, the span separates the punctuation from the break, so no space is added. The same applies to `%%` pairs.
 - Line mode tracks soft breaks that become empty text or whitespace, including half-width and full-width punctuation spacing. If a plugin merges the lines into one token or replaces a break with unrecognized text, the original boundaries may be lost. In that case line decoration and deletion are skipped for the affected inline block.
+- A character reference such as `&#10;` can produce a newline in the output. It does not start a new comment line in the Markdown source. For example, `前文&#10;★公開` keeps `★公開` in line mode.
+- Line mode ignores formatting newlines in `math_inline` output. With `@peaceroad/markdown-it-math-tex-to-mathml` 0.3.4, `★非公開\n本文 $x$` supports line deletion with formatted MathML, compact MathML and SVG. If a single formula hides a source newline, line edits are skipped for that inline block. Use `commentDeleteDiagnostics: 'strict'` to stop rendering when a requested deletion is skipped.
 - Install this plugin once per `markdown-it` instance. Use a fresh instance for a different option set.
 
 ## Install

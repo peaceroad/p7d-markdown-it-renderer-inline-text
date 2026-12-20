@@ -821,6 +821,37 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     }
   }
 
+  // Entity decoding leaves both pairs for the core text converter. The
+  // first conversion shifts the escaped opener and a later active pair.
+  for (const starCommentDelete of [false, true]) {
+    for (const percentCommentDelete of [false, true]) {
+      const md = mdit({ html: true }).use(mdRendererInlineText, {
+        starComment: true, percentComment: true, starCommentDelete, percentCommentDelete,
+        commentDeleteDiagnostics: 'strict',
+      })
+      const star = starCommentDelete ? '' : '<span class="star-comment">★注★</span>'
+      const percent = percentCommentDelete ? '' : '<span class="percent-comment">%%x%%</span>'
+      const src = '&#9733;注&#9733;'
+      assert.strictEqual(md.renderInline(src + '\\%%公開%%'), star + '%%公開%%')
+      assert.strictEqual(md.renderInline('\\★' + src + '\\%%公開\\%%'), '★' + star + '%%公開%%')
+      assert.strictEqual(md.renderInline(src + '\\%%p&#37;&#37;x&#37;&#37;'), star + '%%p' + percent)
+      assert.strictEqual(md.renderInline('\\%%' + src + '\\%%公開%%'), '%%' + star + '%%公開%%')
+      assert.strictEqual(md.renderInline(src + '\\%%%x&#37;&#37;'), star + '%' + percent)
+      // Neither preparse nor fallback deletion can create a marker.
+      for (const note of ['★注★', src]) {
+        assert.strictEqual(md.renderInline('a%' + note + '%公開%%'), 'a%' + star + '%公開%%')
+        assert.strictEqual(md.renderInline('&#37;' + note + '&#37;公開%%'), '%' + star + '%公開%%')
+        assert.strictEqual(md.renderInline('%' + note + '&#37;&#37;x&#37;&#37;'), '%' + star + percent)
+      }
+      if (starCommentDelete) {
+        const tokens = md.parseInline('%★注★&amp;', {})[0].children
+        assert.deepStrictEqual(tokens.map(t => [t.type, t.content]), [['text', '%&']])
+        md.disable('entity')
+        assert.strictEqual(md.parseInline('%★注★&#37;', {})[0].children.length, 1)
+      }
+    }
+  }
+
   // Several interleaved escapes in a joined text token retain their
   // positions after a long prefix and a length-changing ruby conversion.
   for (const html of [false, true]) {
@@ -1522,6 +1553,22 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     assert.strictEqual(
       md.render('A&%%X%%B'),
       '<p>A&amp;<span class="x&quot; onclick=&quot;a&amp;b">%%X%%</span>B</p>\n',
+    )
+  }
+
+  // A late replacement bypasses literal preparse. Escape its source text
+  // once and leave generated ruby tags and escaped class attributes intact.
+  for (const html of [false, true]) {
+    const md = mdit({ html }).use(mdRendererInlineText, {
+      ruby: true, percentComment: true, percentClass: 'x" a&<b>',
+    })
+    md.core.ruler.after('text_join', 'replace_text_for_test', (state) => {
+      state.tokens[0].children[0].content = '<b title="x&">漢字《a&"》</b> %%X&"%%'
+    })
+    assert.strictEqual(
+      md.renderInline('source'),
+      '&lt;b title=&quot;x&amp;&quot;&gt;<ruby>漢字<rp>《</rp><rt>a&amp;&quot;</rt><rp>》</rp></ruby>&lt;/b&gt; '
+        + (html ? '<span class="x&quot; a&amp;&lt;b&gt;">%%X&amp;&quot;%%</span>' : '%%X&amp;&quot;%%'),
     )
   }
 

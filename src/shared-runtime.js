@@ -397,6 +397,7 @@ export const normalizeOptions = (option = {}) => {
     starCommentParagraph: false,
     starCommentLine: false,
     starCommentParagraphClass: false,
+    commentDeleteDiagnostics: false,
     percentComment: false,
     percentCommentDelete: false,
     percentCommentParagraph: false,
@@ -416,6 +417,10 @@ export const normalizeOptions = (option = {}) => {
   opt.ruby = !!opt.ruby
   opt.starCommentDelete = !!(opt.starComment && opt.starCommentDelete)
   opt.percentCommentDelete = !!(opt.percentComment && opt.percentCommentDelete)
+  if (opt.commentDeleteDiagnostics === undefined) opt.commentDeleteDiagnostics = false
+  if (typeof opt.commentDeleteDiagnostics !== 'boolean' && opt.commentDeleteDiagnostics !== 'strict') {
+    throw new TypeError('commentDeleteDiagnostics must be false, true or "strict"')
+  }
   opt.starCommentLine = !!(opt.starComment && opt.starCommentLine)
   opt.percentCommentLine = !!(opt.percentComment && opt.percentCommentLine)
   opt.starCommentParagraph = !!(opt.starComment && opt.starCommentParagraph && !opt.starCommentLine)
@@ -462,8 +467,7 @@ export const createRuntimePlan = (option = {}) => {
   const figureReferenceClass = opt.figureReferenceClass
   const anyEnabled = rubyEnabled || starEnabled || percentEnabled
     || figureReferenceAutoEnabled || figureReferenceManualEnabled
-  // Cache only analyzer-visible recognition modes. Delete and paragraph-class
-  // policies change rendering, but not the cached inline or line ranges.
+  // Deletion, diagnostics and paragraph classes do not affect analyzer ranges.
   const inlineProfileMask = (rubyEnabled ? 1 : 0)
     | (starEnabled ? 2 : 0)
     | (starParagraphEnabled ? 8 : 0)
@@ -475,6 +479,7 @@ export const createRuntimePlan = (option = {}) => {
     | (figureReferenceManualEnabled ? 4096 : 0)
   return Object.freeze({
     rubyEnabled,
+    commentDeleteDiagnostics: opt.commentDeleteDiagnostics,
     starEnabled,
     starDeleteEnabled,
     starParagraphEnabled,

@@ -19,6 +19,14 @@ import {
   scanRuby,
   createRuntimePlan,
 } from './src/shared-runtime.js'
+import {
+  DELETE_EVIDENCE,
+  installDeleteTracker,
+  reportSkippedPairs,
+  runWithDeleteDiagnostics,
+} from './src/comment-delete-diagnostics.js'
+
+export { CommentDeleteError } from './src/comment-delete-diagnostics.js'
 
 // Internal sentinels keep escape parity and raw-angle masking stable across text_join merges.
 // Use noncharacter code points to minimize collisions with user text and toolchain control-char handling.
@@ -26,7 +34,13 @@ const ESCAPED_STAR = '\uFDD0' + STAR_CHAR
 const ESCAPED_PERCENT = '\uFDD2' + PERCENT_MARKER
 const RAW_HTML_LT_SENTINEL = '\uFDD4'
 const RAW_HTML_GT_SENTINEL = '\uFDD5'
+const RAW_HTML_LT_REGEXP = new RegExp(RAW_HTML_LT_SENTINEL, 'g')
+const RAW_HTML_GT_REGEXP = new RegExp(RAW_HTML_GT_SENTINEL, 'g')
+const INLINE_COMMENT = 'renderer_inline_comment'
+const JOIN_GUARD_BREAK = 'renderer_inline_break'
+const JOIN_GUARD_SPACE = 'renderer_inline_spacing'
 const COMMENT_LINE_SOFTBREAKS = Symbol('commentLineSoftbreaks')
+const COMMENT_LINE_RECHECK = Symbol('commentLineRecheck')
 const PARAGRAPH_WRAPPER_ADJUST_NEEDED = Symbol('paragraphWrapperAdjustNeeded')
 const BREAK_SPACING_REGEXP = /^[^\S\r\n]+$/
 const STAR_COMMENT_OPEN_TAG = '<span class="' + DEFAULT_STAR_CLASS + '">'
@@ -41,25 +55,6 @@ const INLINE_HTML_VOID_TAGS = new Set([
   'meta', 'param', 'source', 'track', 'wbr',
 ])
 const INLINE_HTML_RAW_TEXT_TAGS = new Set(['script', 'style', 'textarea', 'title'])
-const HTML_AMP_REGEXP = /&/g
-const HTML_LT_NONTAG_REGEXP = /<(?!\/?[\w\s="/.':;#-\/\?]+>)/g
-const HTML_EMPTY_TAG_REGEXP = /<(\/?)>/g
-const HTML_SLASHED_TAG_REGEXP = /<([^>]+?\/[^>]+?)>/g
-
-const HTML_ENTITY_AMP = 1
-const HTML_ENTITY_LT = 2
-const HTML_ENTITY_GT = 4
-const HTML_ENTITY_QUOT = 8
-const SPECIAL_HTML_NONE = -1
-const SPECIAL_HTML_UNCLOSED = -2
-
-const HTML_GT_NONTAG_REGEXP = (() => {
-  try {
-    return new RegExp("(?<!<\\/?[\\w\\s=\"/.':;#-\\/\\?]+)>(?![^<]*>)", 'g')
-  } catch {
-    return null
-  }
-})()
 
 const fallbackEscapeHtml = (value) => {
   return String(value)
@@ -196,44 +191,13 @@ const createLiteralSegmentProcessor = (md) => {
   }
 }
 
-const maskRawHtmlAngles = (value) => {
-  if (!value) return value
-  const hasLt = value.indexOf('<') !== -1
-  const hasGt = value.indexOf('>') !== -1
-  if (!hasLt && !hasGt) return value
+const maskRawHtmlAngles = (value) => value
+  .replace(/</g, RAW_HTML_LT_SENTINEL)
+  .replace(/>/g, RAW_HTML_GT_SENTINEL)
 
-  let rebuilt = ''
-  for (let i = 0; i < value.length; i++) {
-    const ch = value.charCodeAt(i)
-    if (ch === 60) { // '<'
-      rebuilt += RAW_HTML_LT_SENTINEL
-    } else if (ch === 62) { // '>'
-      rebuilt += RAW_HTML_GT_SENTINEL
-    } else {
-      rebuilt += value[i]
-    }
-  }
-  return rebuilt
-}
-
-const restoreRawHtmlAngles = (value) => {
-  if (!value) return value
-  if (value.indexOf(RAW_HTML_LT_SENTINEL) === -1 && value.indexOf(RAW_HTML_GT_SENTINEL) === -1) {
-    return value
-  }
-  let rebuilt = ''
-  for (let i = 0; i < value.length; i++) {
-    const ch = value[i]
-    if (ch === RAW_HTML_LT_SENTINEL) {
-      rebuilt += '&lt;'
-    } else if (ch === RAW_HTML_GT_SENTINEL) {
-      rebuilt += '&gt;'
-    } else {
-      rebuilt += ch
-    }
-  }
-  return rebuilt
-}
+const restoreRawHtmlAngles = (value) => value
+  .replace(RAW_HTML_LT_REGEXP, '&lt;')
+  .replace(RAW_HTML_GT_REGEXP, '&gt;')
 
 const restoreMaskedRubyTags = (value) => {
   if (!value) return value
@@ -284,16 +248,6 @@ const restoreMaskedRubyTags = (value) => {
   return out + value.slice(cursor)
 }
 
-const getHtmlEntityFlags = (value) => {
-  if (!value) return 0
-  let flags = 0
-  if (value.indexOf('&') !== -1) flags |= HTML_ENTITY_AMP
-  if (value.indexOf('<') !== -1) flags |= HTML_ENTITY_LT
-  if (value.indexOf('>') !== -1) flags |= HTML_ENTITY_GT
-  if (value.indexOf('"') !== -1) flags |= HTML_ENTITY_QUOT
-  return flags
-}
-
 const detectRubyWrapper = (tokens, idx) => {
   if (!tokens[idx - 1] || !tokens[idx + 1]) return false
   const meta = tokens[idx] && tokens[idx].meta
@@ -309,29 +263,6 @@ const detectRubyWrapper = (tokens, idx) => {
     && closeInfo.tagName === 'ruby'
     && closeInfo.isClosing
   )
-}
-
-const findSpecialHtmlEnd = (value, start) => {
-  if (start + 1 >= value.length) return SPECIAL_HTML_NONE
-  const next = value.charCodeAt(start + 1)
-  if (next === 33) { // '!'
-    if (start + 3 < value.length
-      && value.charCodeAt(start + 2) === 45
-      && value.charCodeAt(start + 3) === 45) {
-      const end = value.indexOf('-->', start + 4)
-      return end === -1 ? SPECIAL_HTML_UNCLOSED : end + 2
-    }
-    if (value.startsWith('<![CDATA[', start)) {
-      const end = value.indexOf(']]>', start + 9)
-      return end === -1 ? SPECIAL_HTML_UNCLOSED : end + 2
-    }
-    return SPECIAL_HTML_NONE
-  }
-  if (next === 63) { // '?'
-    const end = value.indexOf('?>', start + 2)
-    return end === -1 ? SPECIAL_HTML_UNCLOSED : end + 1
-  }
-  return SPECIAL_HTML_NONE
 }
 
 const getInlineHtmlTagInfo = (tag) => {
@@ -366,47 +297,6 @@ const updateInlineHtmlBalance = (tagStack, rawTextTag, info) => {
   }
   tagStack.push(info.tagName)
   return INLINE_HTML_RAW_TEXT_TAGS.has(info.tagName) ? info.tagName : ''
-}
-
-const findHtmlTagEnd = (value, start) => {
-  const specialEnd = findSpecialHtmlEnd(value, start)
-  if (specialEnd >= start) return specialEnd
-  if (specialEnd === SPECIAL_HTML_UNCLOSED) return -1
-  let idx = start + 1
-  let quote = 0
-  while (idx < value.length) {
-    const ch = value.charCodeAt(idx)
-    if (quote) {
-      if (ch === quote) quote = 0
-    } else if (ch === 34 || ch === 39) { // " or '
-      quote = ch
-    } else if (ch === 62) { // '>'
-      return idx
-    }
-    idx++
-  }
-  return -1
-}
-
-const isEscapableHtmlTag = (tag) => {
-  if (!tag || tag.length < 3 || tag.charCodeAt(0) !== 60 || tag.charCodeAt(tag.length - 1) !== 62) {
-    return false
-  }
-  if (tag.startsWith('<!--') || tag.startsWith('<!') || tag.startsWith('<?')) {
-    return false
-  }
-  const tagMatch = tag.match(INLINE_HTML_TAG_REGEXP)
-  if (!tagMatch) return false
-
-  const isClosing = !!tagMatch[1]
-  const tail = tag.slice(tagMatch[0].length, -1).trim()
-  if (isClosing) {
-    return tail === ''
-  }
-  if (!tail || tail === '/') return true
-  // malformed like <e/ee> is not treated as a tag-like token.
-  if (tail.charCodeAt(0) === 47) return false
-  return true
 }
 
 const safeCoreRule = (md, id, handler) => {
@@ -453,6 +343,14 @@ const patchCoreRulerOrderGuard = (md) => {
     const original = ruler[methodName]
     if (typeof original !== 'function') return
     ruler[methodName] = function guardedCoreRulerMutator (...args) {
+      // Read the parsed children first. A later after('inline', ...) rule
+      // can move cjk_breaks immediately ahead of itself (strong-ja).
+      if (methodName === 'after' && args[0] === 'inline' && ruler.__rules__) {
+        for (const { name } of ruler.__rules__) {
+          if (name === 'comment_delete_diagnostics' || name === 'star_comment_line_marker'
+            || name === 'percent_comment_line_marker' || name === 'inline_comment_leaves') args[0] = name
+        }
+      }
       const result = original.apply(this, args)
       ensureCoreRuleOrder(md)
       return result
@@ -562,7 +460,7 @@ const suppressInlineChildren = (tokens) => {
 }
 
 const normalizeEscapeSentinels = (text, token, starEnabled, percentEnabled) => {
-  if (!text || (token.meta && token.meta.__sentinelNormalized)) return text
+  if (!text) return text
   let star = starEnabled ? text.indexOf(ESCAPED_STAR) : -1
   let percent = percentEnabled ? text.indexOf(ESCAPED_PERCENT) : -1
   if (star === -1 && percent === -1) return text
@@ -584,6 +482,11 @@ const normalizeEscapeSentinels = (text, token, starEnabled, percentEnabled) => {
       star = text.indexOf(ESCAPED_STAR, cursor)
     } else {
       if (!meta.__forceEscapedPercents) meta.__forceEscapedPercents = []
+      // Removing the sentinel must not join a preceding % to the first
+      // escaped %. The second % may still start a pair with a later %.
+      if (text.charCodeAt(pos - 1) === PERCENT_CHAR_CODE) {
+        meta.__forceEscapedPercents.push(rebuilt.length - 1)
+      }
       meta.__forceEscapedPercents.push(rebuilt.length)
       percent = text.indexOf(ESCAPED_PERCENT, cursor)
     }
@@ -636,24 +539,13 @@ const createEscapeMetaInlineRule = (starEnabled, percentEnabled) => {
     }
 
     const escaped = (run & 1) === 1
-    const keep = run >> 1
-    const keepStr = keep > 0 ? '\\'.repeat(keep) : ''
-
-    if (!escaped) {
-      if (!silent) {
-        const token = state.push('text', '', 0)
-        token.content = keepStr
-      }
-      state.pos = pos
-      return true
-    }
-
     if (!silent) {
       const token = state.push('text', '', 0)
-      token.content = keepStr + (isStar ? ESCAPED_STAR : ESCAPED_PERCENT)
+      const prefix = '\\'.repeat(run >> 1)
+      token.content = escaped ? prefix + (isStar ? ESCAPED_STAR : ESCAPED_PERCENT) : prefix
     }
-
-    state.pos = isStar ? pos + 1 : pos + 2
+    // An even run leaves the marker for the next inline rule.
+    state.pos = escaped ? pos + (isStar ? 1 : 2) : pos
     return true
   }
 }
@@ -716,6 +608,7 @@ const createInlinePreparseRule = (runtime, preparseProfile) => {
   const percentDeleteMode = !!preparseProfile.percentDeleteMode
   const percentClass = preparseProfile.percentClass || DEFAULT_PERCENT_CLASS
   const processLiteralSegment = preparseProfile.processLiteralSegment
+  const rejectDelete = preparseProfile.rejectDelete
   const figureReferenceTag = runtime.figureReferenceTag
   const figureReferenceClass = runtime.figureReferenceClass
   const starInlineEnabled = runtime.starInlineEnabled
@@ -818,7 +711,13 @@ const createInlinePreparseRule = (runtime, preparseProfile) => {
         )
       : rawSegment
     const segment = processLiteralSegment(segmentSource, state, renderSegment)
-    if (segment === null) return false
+    if (segment === null) {
+      // Silent link-label probes can visit the same pair speculatively.
+      if (deleteMode && !silent && rejectDelete) {
+        rejectDelete(state.tokens, markerType === 1 ? STAR_CHAR : PERCENT_MARKER, candidateStart, end)
+      }
+      return false
+    }
     if (silent) {
       state.pos = end
       return true
@@ -830,6 +729,7 @@ const createInlinePreparseRule = (runtime, preparseProfile) => {
     }
     if (!deleteMode) {
       const token = state.push('html_inline', '', 0)
+      token.markup = markerType === 1 ? STAR_CHAR : PERCENT_MARKER
       token.meta = token.meta || {}
       token.meta.__rendererInlineGenerated = true
       if (markerType === 1) {
@@ -837,10 +737,61 @@ const createInlinePreparseRule = (runtime, preparseProfile) => {
       } else {
         token.content = '<span class="' + percentClass + '">' + segment + '</span>'
       }
+    } else if (markerType === 1 && percentInlineEnabled && state.md.options.html && end < max
+      && (src[end] === '%' || src[end] === '&')) {
+      // Do not let text_join invent a %% opener across a deleted star
+      // pair. Either side can be a decoded character reference.
+      const last = state.tokens[state.tokens.length - 1]
+      const left = state.pending || (last && isJoinableText(last) && last.content)
+      if (left && left.endsWith('%')) {
+        // The longest numeric percent references are &#0000037; and
+        // &#x000025;. Ask the active entity rule about just this reference.
+        const ref = src[end] === '&' && src.slice(end, Math.min(max, end + 10)).match(/^&[#\w]+;/)
+        if (src[end] === '%' || (ref && processLiteralSegment(ref[0], state) === '%')) {
+          state.push('html_inline', '', 0)
+        }
+      }
     }
 
     state.pos = end
     return true
+  }
+}
+
+// strong-ja can move cjk_breaks ahead of linkify and text_join after
+// installation. Ruler mutations and enable/disable invalidate this cache.
+const cjkOrderCache = new WeakMap()
+const getCjkOrder = (ruler) => {
+  const key = ruler.__cache__
+  const cached = key && cjkOrderCache.get(key)
+  if (cached) return cached
+  let cjk = false
+  let beforeJoin = false
+  const order = { exposePairs: false, protectJoin: false }
+  for (const rule of ruler.__rules__ || []) {
+    if (!rule.enabled) continue
+    if (rule.name === 'cjk_breaks') cjk = true
+    else if (rule.name === 'comment_line_before_join') beforeJoin = cjk
+    else if (rule.name === 'comment_line_successors') order.protectJoin = beforeJoin
+    else if (rule.name === 'inline_ruler_convert') order.exposePairs = cjk
+  }
+  if (key) cjkOrderCache.set(key, order)
+  return order
+}
+
+// CJK spacing treats ordinary HTML tags as transparent. Expose a complete
+// pair as one visible element, with its delimiter for silent source probes.
+// Direct inline.parse calls and image descriptions stay html_inline.
+const exposeInlineComments = (state) => {
+  if (!getCjkOrder(state.md.core.ruler).exposePairs || !state.src || !state.src.includes('\n')
+    || (!state.src.includes(STAR_CHAR) && !state.src.includes(PERCENT_MARKER))) return
+  for (const block of state.tokens) {
+    if (!block || block.type !== 'inline' || !block.children
+      || typeof block.content !== 'string' || !block.content.includes('\n')) continue
+    for (const token of block.children) {
+      if (!token || token.type !== 'html_inline' || !token.meta || !token.meta.__rendererInlineGenerated) continue
+      token.type = INLINE_COMMENT
+    }
   }
 }
 
@@ -934,9 +885,11 @@ const isIgnoredCommentLineToken = (token) => {
 const isLineBreakToken = (token, softbreaks) => {
   if (!token) return false
   const type = token.type
-  if (type === 'softbreak' || type === 'hardbreak') return true
-  // Only a parsed softbreak can act as a boundary after conversion to text.
-  if (type !== 'text' || !softbreaks || !softbreaks.has(token)) return false
+  if (type === 'hardbreak') return true
+  if (type === 'softbreak') return !softbreaks || softbreaks.has(token)
+  // An entity-only candidate can use an intact parser break, but never
+  // an empty text token in place of it.
+  if (type !== 'text' || !softbreaks || softbreaks.get(token) === undefined) return false
   return token.content === '' || BREAK_SPACING_REGEXP.test(token.content)
 }
 
@@ -951,19 +904,31 @@ const countStringLineBreaks = (value) => {
   return count
 }
 
-const hasReliableInlineLineBoundaries = (sourceBreakCount, tokens, softbreaks) => {
-  if (!sourceBreakCount) return true
+const isJoinableText = (token) => token && (token.type === 'text' || token.type === 'text_special')
+
+// Text can contain decoded entities such as &#10;, and math_inline may
+// hold formatted MathML or SVG. Neither establishes a source newline.
+const countEmbeddedLineBreaks = (token) => isJoinableText(token) || token.type === 'math_inline'
+  ? 0
+  : countStringLineBreaks(token.content)
+
+// A negative result means some original boundaries cannot be accounted
+// for. Zero lets the line scan skip the second pass over token contents.
+const countOpaqueLineBreaks = (source, tokens, softbreaks) => {
+  const sourceBreakCount = countStringLineBreaks(source)
+  if (!sourceBreakCount) return 0
   let tokenBreakCount = 0
+  let opaque = 0
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]
     if (isLineBreakToken(token, softbreaks)) {
       tokenBreakCount++
     } else if (token) {
-      tokenBreakCount += countStringLineBreaks(token.content)
+      opaque += countEmbeddedLineBreaks(token)
     }
-    if (tokenBreakCount > sourceBreakCount) return false
+    if (tokenBreakCount + opaque > sourceBreakCount) return -1
   }
-  return tokenBreakCount === sourceBreakCount
+  return tokenBreakCount + opaque === sourceBreakCount ? opaque : -1
 }
 
 const findLastVisibleTokenIndex = (tokens, start, end) => {
@@ -1022,7 +987,7 @@ const markInlineLeafWrappers = (tokens, start, end, metaKey) => {
   }
 }
 
-const deleteCommentLine = (tokens, start, end, breakIdx, preserveStructure) => {
+const deleteCommentLine = (tokens, start, end, preserveStructure) => {
   tokens.__commentLineDeleteApplied = true
   for (let i = start; i < end; i++) {
     if (!preserveStructure || !isInlineStructureToken(tokens[i])) {
@@ -1034,109 +999,150 @@ const deleteCommentLine = (tokens, start, end, breakIdx, preserveStructure) => {
   // deletion may already have consumed it, in which case use the next break.
   if (beforeIdx >= 0 && !tokens[beforeIdx].hidden) {
     suppressInlineTokenOutput(tokens[beforeIdx])
-  } else if (breakIdx !== -1 && tokens[breakIdx]) {
-    suppressInlineTokenOutput(tokens[breakIdx])
+  } else if (tokens[end]) {
+    suppressInlineTokenOutput(tokens[end])
   }
 }
 
-const applyCommentLineAction = (
-  tokens,
-  start,
-  end,
-  breakIdx,
-  firstTokenIdx,
-  deleteMode,
-  startMetaKey,
-  endMetaKey,
-  leafMetaKey,
-) => {
-  const endTokenIdx = findLastVisibleTokenIndex(tokens, start, end)
-  if (endTokenIdx === -1) return
-  const wrapperBalanced = isBalancedInlineWrapperRange(tokens, firstTokenIdx, endTokenIdx + 1)
-
+const applyCommentLineAction = (tokens, start, end, firstTokenIdx, star, deleteMode) => {
+  // Only decoration needs the position of the last visible token.
+  const endTokenIdx = deleteMode ? end - 1 : findLastVisibleTokenIndex(tokens, firstTokenIdx, end)
+  const balanced = isBalancedInlineWrapperRange(tokens, firstTokenIdx, endTokenIdx + 1)
   if (deleteMode) {
-    deleteCommentLine(tokens, start, end, breakIdx, !wrapperBalanced)
+    deleteCommentLine(tokens, start, end, !balanced)
     return
   }
-  if (!wrapperBalanced) {
-    markInlineLeafWrappers(tokens, firstTokenIdx, endTokenIdx + 1, leafMetaKey)
+  if (!balanced) {
+    const leaf = star ? '__starLineGlobalLeaf' : '__percentLineGlobalLeaf'
+    markInlineLeafWrappers(tokens, firstTokenIdx, endTokenIdx + 1, leaf)
     return
   }
 
   const firstToken = tokens[firstTokenIdx]
   firstToken.meta = firstToken.meta || {}
-  firstToken.meta[startMetaKey] = true
+  firstToken.meta[star ? '__starLineGlobalStart' : '__percentLineGlobalStart'] = true
   const endToken = tokens[endTokenIdx]
   endToken.meta = endToken.meta || {}
-  endToken.meta[endMetaKey] = true
+  endToken.meta[star ? '__starLineGlobalEnd' : '__percentLineGlobalEnd'] = true
 }
 
-const annotateCommentLine = (
-  tokens, start, end, markStar, starDeleteMode, markPercent, percentDeleteMode,
-) => {
-  const first = findFirstVisibleTokenIndex(tokens, start, end)
-  const marker = leadingCommentMarker(tokens[first], markStar, markPercent, true)
-  const breakIdx = end < tokens.length ? end : -1
-  if (marker === STAR_CHAR) {
-    applyCommentLineAction(
-      tokens, start, end, breakIdx, first, starDeleteMode,
-      '__starLineGlobalStart', '__starLineGlobalEnd', '__starLineGlobalLeaf',
-    )
-    return !starDeleteMode
+// Recover the physical line from parser offsets only when a companion
+// plugin has supplied ignored intervals. Token counts alone drift after
+// hidden newlines (for example, those normalized inside a code span).
+const indexParsedLines = (entries, source) => {
+  const starts = new Map()
+  let line = 0
+  let next = source ? source.indexOf('\n') : -1
+  for (const entry of entries) {
+    while (next !== -1 && next < entry.pos) {
+      line++
+      next = source.indexOf('\n', next + 1)
+    }
+    entry.line = line
+    starts.set(entry.boundary, entry)
   }
-  if (marker === PERCENT_MARKER) {
-    applyCommentLineAction(
-      tokens, start, end, breakIdx, first, percentDeleteMode,
-      '__percentLineGlobalStart', '__percentLineGlobalEnd', '__percentLineGlobalLeaf',
-    )
-    return !percentDeleteMode
+  return starts
+}
+
+// Inspect the live text before normalizing escapes or converting any
+// remaining pairs. Later text conversion can consume just one delimiter.
+const hasSurvivingMarker = (tokens, marker, mode) => {
+  const escaped = marker === STAR_CHAR ? ESCAPED_STAR : ESCAPED_PERCENT
+  for (const token of tokens) {
+    if (!token || token.hidden || (token.meta && token.meta.__insideRawHtmlInline)) continue
+    if (mode === 'inline' && token.type === 'image' && token.children) {
+      if (hasSurvivingMarker(token.children, marker, mode)) return true
+      continue
+    }
+    if (token.type !== 'text' || !token.content) continue
+    const text = token.content
+    for (let pos = text.indexOf(marker); pos !== -1; pos = text.indexOf(marker, pos + 1)) {
+      if (!pos || !text.startsWith(escaped, pos - 1)) return true
+    }
   }
   return false
 }
 
+// Both editing and diagnostics follow the same live line scan. Original
+// positions can explain a skipped deletion but never authorize an edit.
 const markCommentLinesGlobal = (
-  block, markStar, starDeleteMode, markPercent, percentDeleteMode,
-  hasSourceLineBreaks, softbreaks, ignoredLines,
+  block, runtime, softbreaks, opaqueBreaks, ignoredLines, report, evidence,
 ) => {
   const tokens = block.children
-  let absoluteLine = ignoredLines && block.map ? block.map[0] : null
-  const trackLines = typeof absoluteLine === 'number'
-
-  let needsWrappers = false
+  const reliable = opaqueBreaks >= 0
+  const firstLine = ignoredLines && block.map ? block.map[0] : null
+  const countOpaqueBreaks = opaqueBreaks > 0 || (!reliable && firstLine !== null)
+  const entries = !reliable && evidence && evidence.lines
+  const starts = entries && indexParsedLines(entries, firstLine !== null && block.content)
+  const { starLineEnabled, percentLineEnabled, starDeleteEnabled, percentDeleteEnabled } = runtime
+  let line = 0
   let lineStart = 0
+  let needsWrappers = false
+  let shifted = false
   while (lineStart < tokens.length) {
     let lineEnd = lineStart
     let opaqueLineBreakCount = 0
-    while (lineEnd < tokens.length && !isLineBreakToken(tokens[lineEnd], softbreaks)) {
-      const content = tokens[lineEnd] && tokens[lineEnd].content
-      if (hasSourceLineBreaks) {
-        opaqueLineBreakCount += countStringLineBreaks(content)
+    while (lineEnd < tokens.length) {
+      const token = tokens[lineEnd]
+      if (isLineBreakToken(token, softbreaks)) break
+      const observed = starts && starts.get(token)
+      if (observed) {
+        // A replaced break can still separate text for reporting only.
+        // A merge into the break object itself needs the fallback below.
+        const { marker } = observed
+        if (!marker || !token.content || !token.content.includes(marker)) break
       }
+      if (countOpaqueBreaks && token) opaqueLineBreakCount += countEmbeddedLineBreaks(token)
       lineEnd++
     }
-    // cjk_breaks may insert punctuation spacing separately between the
-    // emptied break and its original successor. Keep that space outside
-    // both wrappers and consume it together with the break on deletion.
+    // CJK punctuation spacing can be inserted just after the original
+    // break. Only whitespace may be consumed together with that break.
     const boundary = tokens[lineEnd]
+    let nextShifted = false
     if (
       softbreaks && boundary && boundary.type === 'text' && boundary.content === ''
       && lineEnd + 2 < tokens.length && softbreaks.get(boundary) === tokens[lineEnd + 2]
     ) {
       const space = tokens[lineEnd + 1]
       if (space && space.type === 'text' && BREAK_SPACING_REGEXP.test(space.content)) lineEnd++
+      else nextShifted = true
     }
-    // Raw inline tags/comments may carry source newlines inside one token.
-    // Their individual editor lines cannot be wrapped or deleted safely.
-    const shouldSkip = trackLines && ignoredLines.has(absoluteLine)
-    if (!shouldSkip && opaqueLineBreakCount === 0) {
-      const decorated = annotateCommentLine(
-        tokens, lineStart, lineEnd, markStar, starDeleteMode, markPercent, percentDeleteMode,
-      )
-      if (decorated) needsWrappers = true
+    const ignored = firstLine !== null && ignoredLines.has(firstLine + line)
+    if (!ignored && (!opaqueLineBreakCount || report)) {
+      const first = findFirstVisibleTokenIndex(tokens, lineStart, lineEnd)
+      // A separate non-whitespace insertion can itself look like a marker.
+      // Only the displaced source marker is relevant, and only for reporting.
+      const displaced = shifted && first === lineStart
+      const marker = leadingCommentMarker(tokens[displaced ? first + 1 : first], starLineEnabled, percentLineEnabled, true)
+      if (marker) {
+        const star = marker === STAR_CHAR
+        const remove = star ? starDeleteEnabled : percentDeleteEnabled
+        if (!reliable || displaced || opaqueLineBreakCount) {
+          if (remove && report) {
+            report(block, marker, 'line', reliable && !displaced ? 'opaque-multiline-token' : 'unreliable-line-boundary')
+          }
+        } else {
+          applyCommentLineAction(tokens, lineStart, lineEnd, first, star, remove)
+          if (!remove) needsWrappers = true
+          else if (evidence && evidence.pairs) {
+            if (!evidence.deletedLines) evidence.deletedLines = new Set()
+            evidence.deletedLines.add(line)
+          }
+        }
+      }
     }
-    lineStart = lineEnd < tokens.length ? lineEnd + 1 : tokens.length
-    if (absoluteLine !== null) {
-      absoluteLine += opaqueLineBreakCount + 1
+    const parsed = starts && starts.get(boundary)
+    if (parsed) starts.delete(boundary)
+    line = parsed && firstLine !== null ? parsed.line : line + opaqueLineBreakCount + 1
+    lineStart = lineEnd + 1
+    shifted = nextShifted
+  }
+  // A lost break is only evidence of a skipped deletion if the original
+  // marker still occurs in the surviving text.
+  if (starts && starts.size) {
+    for (const entry of starts.values()) {
+      if (!entry.marker || (firstLine !== null && ignoredLines.has(firstLine + entry.line))) continue
+      report(block, entry.marker, 'line', 'unreliable-line-boundary', hasSurvivingMarker)
     }
   }
   return needsWrappers
@@ -1144,21 +1150,18 @@ const markCommentLinesGlobal = (
 
 const ensureCommentLineCores = (md, markStar, markPercent) => {
   if (!md || !md.core || !md.core.ruler) return
+  const ruler = md.core.ruler
   const prepareCommentLines = (state) => {
     // Both rule names share this pass. Null means it ran without finding
     // any softbreaks to track, while undefined means it has yet to run.
     if (state[COMMENT_LINE_SOFTBREAKS] !== undefined) return
-    if (!state.tokens || !state.tokens.length || !state.src) {
-      state[COMMENT_LINE_SOFTBREAKS] = null
-      return
-    }
+    state[COMMENT_LINE_SOFTBREAKS] = null
+    if (!state.tokens || !state.tokens.length || !state.src || !state.src.includes('\n')) return
     const scanStar = markStar && state.src.indexOf(STAR_CHAR) !== -1
     const scanPercent = markPercent && state.src.indexOf(PERCENT_MARKER) !== -1
-    if ((!scanStar && !scanPercent) || state.src.indexOf('\n') === -1) {
-      state[COMMENT_LINE_SOFTBREAKS] = null
-      return
-    }
+    if (!scanStar && !scanPercent && !state.src.includes('&')) return
 
+    const { protectJoin } = getCjkOrder(ruler)
     let softbreaks = null
     for (let i = 0; i < state.tokens.length; i++) {
       const token = state.tokens[i]
@@ -1168,7 +1171,7 @@ const ensureCommentLineCores = (md, markStar, markPercent) => {
       const children = token.children
       let candidate = (scanStar && content.indexOf(STAR_CHAR) !== -1)
         || (scanPercent && content.indexOf(PERCENT_MARKER) !== -1)
-      if (!candidate) {
+      if (!candidate && (scanStar || scanPercent)) {
         for (let j = 0; j < children.length; j++) {
           const child = children[j]
           if (!child || child.type !== 'text' || typeof child.content !== 'string') continue
@@ -1179,13 +1182,29 @@ const ensureCommentLineCores = (md, markStar, markPercent) => {
           }
         }
       }
-      if (!candidate) continue
-      // Token identities survive index shifts from linkification and joins.
+      if (!candidate && !content.includes('&')) continue
+      if (!softbreaks) softbreaks = new WeakMap()
+      // The break survives linkify and text_join, but its successor can
+      // be replaced when a link splits text or a character reference joins it.
+      let recheck = false
       for (let j = 0; j < children.length; j++) {
         const child = children[j]
         if (!child || child.type !== 'softbreak') continue
-        if (!softbreaks) softbreaks = new WeakMap()
-        softbreaks.set(child, children[j + 1])
+        // A decoded entity may supply a marker or a newline. Remember
+        // which breaks are genuine even when no literal marker was found.
+        if (!candidate) {
+          softbreaks.set(child, undefined)
+          continue
+        }
+        const next = children[j + 1]
+        softbreaks.set(child, next || null)
+        if (!recheck) {
+          recheck = protectJoin || (isJoinableText(next) && (md.options.linkify || isJoinableText(children[j + 2])))
+        }
+      }
+      if (recheck) {
+        if (!state[COMMENT_LINE_RECHECK]) state[COMMENT_LINE_RECHECK] = { blocks: [], protectJoin }
+        state[COMMENT_LINE_RECHECK].blocks.push(token)
       }
     }
     state[COMMENT_LINE_SOFTBREAKS] = softbreaks
@@ -1193,9 +1212,58 @@ const ensureCommentLineCores = (md, markStar, markPercent) => {
 
   // Capture line boundaries before cjk_breaks in either installation order.
   // The guarded tail still validates and converts the live children.
-  const ruler = md.core.ruler
   if (markStar) ruler.after('inline', 'star_comment_line_marker', prepareCommentLines)
   if (markPercent) ruler.after('inline', 'percent_comment_line_marker', prepareCommentLines)
+  // Identify separate spacing before linkify can replace the successor.
+  // Keep both tokens out of text_join, including custom non-space separators.
+  ruler.before('linkify', 'comment_line_before_join', (state) => {
+    const recheck = state[COMMENT_LINE_RECHECK]
+    if (!recheck || !recheck.protectJoin) return
+    const softbreaks = state[COMMENT_LINE_SOFTBREAKS]
+    for (const { children } of recheck.blocks) {
+      if (!children) continue
+      for (let i = 0; i < children.length; i++) {
+        const token = children[i]
+        if (!token || token.type !== 'text') continue
+        const next = softbreaks.get(token)
+        if (next === undefined) continue
+        token.type = JOIN_GUARD_BREAK
+        const space = children[i + 1]
+        if (!token.content && space && space.type === 'text' && i + 2 < children.length
+          && next === children[i + 2]) space.type = JOIN_GUARD_SPACE
+      }
+    }
+  })
+  ruler.after('text_join', 'comment_line_successors', (state) => {
+    const recheck = state[COMMENT_LINE_RECHECK]
+    if (!recheck) return
+    const softbreaks = state[COMMENT_LINE_SOFTBREAKS]
+    // A later core rule can rebuild entire blocks as well as their children.
+    const blocks = recheck.protectJoin ? state.tokens : recheck.blocks
+    for (const { type, children } of blocks) {
+      if (type !== 'inline' || !children) continue
+      for (let i = 0; i < children.length; i++) {
+        const token = children[i]
+        if (!token) continue
+        if (token.type === JOIN_GUARD_SPACE) {
+          token.type = 'text'
+          continue
+        }
+        if (token.type === JOIN_GUARD_BREAK) {
+          token.type = 'text'
+          const space = children[i + 1]
+          if (space && space.type === JOIN_GUARD_SPACE && softbreaks.has(token)) {
+            softbreaks.set(token, children[i + 2])
+          }
+          continue
+        }
+        if (token.type !== 'softbreak') continue
+        // Never promote a replacement break or infer a boundary from text.
+        const previous = softbreaks.get(token)
+        if (previous && previous !== children[i + 1]) softbreaks.set(token, children[i + 1])
+      }
+    }
+  })
 }
 
 const shouldHideParagraphWrapper = (children) => {
@@ -1350,83 +1418,23 @@ const ensureParagraphWrapperCore = (md) => {
   })
 }
 
-const escapeInlineHtml = (value, flags) => {
-  const hasAmp = (flags & HTML_ENTITY_AMP) !== 0
-  const hasLt = (flags & HTML_ENTITY_LT) !== 0
-  const hasGt = (flags & HTML_ENTITY_GT) !== 0
-  const hasQuot = (flags & HTML_ENTITY_QUOT) !== 0
-  if (!hasAmp && !hasLt && !hasGt && !hasQuot) return value
-
-  const hasTagQuote = value.indexOf('"') !== -1 || value.indexOf('\'') !== -1
-  if (!hasAmp && !hasQuot && HTML_GT_NONTAG_REGEXP && (!hasGt || !hasTagQuote)) {
-    let escaped = value
-    if (hasLt) {
-      escaped = escaped.replace(HTML_LT_NONTAG_REGEXP, '&lt;')
-    }
-    if (hasGt) {
-      escaped = escaped.replace(HTML_GT_NONTAG_REGEXP, '&gt;')
-    }
-    if (hasLt) {
-      escaped = escaped
-        .replace(HTML_EMPTY_TAG_REGEXP, '&lt;$1&gt;')
-        .replace(HTML_SLASHED_TAG_REGEXP, '&lt;$1&gt;')
-    }
-    return escaped
-  }
-
-  const parseTags = hasLt || hasGt || (hasAmp && value.indexOf('<') !== -1) || hasQuot
-  if (!parseTags) {
-    let escaped = value
-    if (hasAmp) escaped = escaped.replace(HTML_AMP_REGEXP, '&amp;')
-    if (hasQuot) escaped = escaped.replace(/"/g, '&quot;')
-    return escaped
-  }
-
-  let rebuilt = ''
-  let i = 0
-  while (i < value.length) {
+// Source angles are masked before conversion. The only tags here are our
+// ruby and span tags, whose class attributes have already been escaped.
+const escapeInlineHtml = (value) => {
+  let out = ''
+  let start = 0
+  for (let i = 0; i < value.length; i++) {
     const ch = value.charCodeAt(i)
     if (ch === 60) { // '<'
-      const end = findHtmlTagEnd(value, i)
-      if (end === -1) {
-        rebuilt += hasLt ? '&lt;' : '<'
-        i++
-        continue
-      }
-      const tag = value.slice(i, end + 1)
-      if (isEscapableHtmlTag(tag)) {
-        rebuilt += tag
-      } else if (hasLt) {
-        let inner = tag.slice(1, -1)
-        if (hasAmp && inner.indexOf('&') !== -1) {
-          inner = inner.replace(HTML_AMP_REGEXP, '&amp;')
-        }
-        rebuilt += '&lt;' + inner + '&gt;'
-      } else {
-        rebuilt += tag
-      }
-      i = end + 1
-      continue
+      const end = value.indexOf('>', i + 1)
+      if (end !== -1) i = end
+    } else if (ch === 38 || ch === 34) { // '&' or '"'
+      if (start < i) out += value.slice(start, i)
+      out += ch === 38 ? '&amp;' : '&quot;'
+      start = i + 1
     }
-    if (ch === 62) { // '>'
-      rebuilt += hasGt ? '&gt;' : '>'
-      i++
-      continue
-    }
-    if (ch === 38) { // '&'
-      rebuilt += hasAmp ? '&amp;' : '&'
-      i++
-      continue
-    }
-    if (ch === 34) { // '"'
-      rebuilt += hasQuot ? '&quot;' : '"'
-      i++
-      continue
-    }
-    rebuilt += value[i]
-    i++
   }
-  return rebuilt
+  return start ? out + value.slice(start) : value
 }
 
 const createRubyMarkup = (base, reading, includeWrapper) => {
@@ -1451,7 +1459,7 @@ const convertRubyKnown = (text, hasRubyWrapper) => {
 // Fallback for markers present in live text after the inline preparse.
 // The percent marker can overlap an escaped pair, so advance only one
 // character when an escaped candidate is skipped.
-const convertInlineCommentSegment = (text, marker, openTag, forcedEscaped) => {
+const convertInlineCommentSegment = (text, marker, openTag, forcedEscaped, protectPercentJoin = false) => {
   let pos = text.indexOf(marker)
   if (pos === -1) return text
   const width = marker.length
@@ -1477,7 +1485,13 @@ const convertInlineCommentSegment = (text, marker, openTag, forcedEscaped) => {
       rebuilt += text.slice(cursor, open - escapes)
       if (escapes) rebuilt += '\\'.repeat(escapes >> 1)
       cursor = pos + width
-      if (openTag) rebuilt += openTag + text.slice(open, cursor) + '</span>'
+      if (openTag) {
+        rebuilt += openTag + text.slice(open, cursor) + '</span>'
+      } else if (protectPercentJoin && text[cursor] === '%') {
+        // Keep a following % separate until the percent scan finishes.
+        // Source angles are masked and no generated tag contains <>.
+        rebuilt += '<>'
+      }
       open = -1
     }
     pos = text.indexOf(marker, pos + width)
@@ -1549,7 +1563,7 @@ const convertManualFigureReferences = (children, className, strongTag, emphasisT
   }
 }
 
-const prepareCommentParagraph = (state, index, children, runtime) => {
+const prepareCommentParagraph = (state, index, children, runtime, report) => {
   const first = findFirstVisibleTokenIndex(children)
   const marker = leadingCommentMarker(
     children[first], runtime.starParagraphEnabled, runtime.percentParagraphEnabled, false,
@@ -1565,7 +1579,10 @@ const prepareCommentParagraph = (state, index, children, runtime) => {
   const open = state.tokens[index - 1]
   if (!open || open.type !== 'paragraph_open') return ''
   if (remove) {
-    if (!isBalancedInlineWrapperRange(children, 0, children.length)) return ''
+    if (!isBalancedInlineWrapperRange(children, 0, children.length)) {
+      if (report) report(state.tokens[index], marker, 'paragraph', 'unbalanced-paragraph')
+      return ''
+    }
     if (star) children.__starCommentParagraphDelete = true
     else children.__percentCommentParagraphDelete = true
   } else {
@@ -1589,7 +1606,7 @@ const compileInlineTokenRunner = (runtime, htmlEnabled, percentClass) => {
   const figureReferenceManualEmphasisTag = figureReferenceManualTagFromMarker ? 'i' : figureReferenceTag
   const paragraphMode = starParagraphEnabled || percentParagraphEnabled
 
-  return (state) => {
+  return (state, report) => {
     const tokens = state.tokens
     if (!tokens || !tokens.length) return
     const softbreaks = state[COMMENT_LINE_SOFTBREAKS]
@@ -1597,10 +1614,12 @@ const compileInlineTokenRunner = (runtime, htmlEnabled, percentClass) => {
 
     for (let i = 0; i < tokens.length; i++) {
       const blockToken = tokens[i]
-      if (!blockToken || blockToken.type !== 'inline' || !blockToken.children || !blockToken.children.length) {
-        continue
-      }
+      if (!blockToken || blockToken.type !== 'inline') continue
+      const evidence = report && blockToken[DELETE_EVIDENCE]
+      // Release all parser references without changing the block's shape again.
+      if (evidence) blockToken[DELETE_EVIDENCE] = undefined
       const children = blockToken.children
+      if (!children || !children.length) continue
       const blockContent = blockToken.content || ''
       let blockHasStar = starEnabled && blockContent.indexOf(STAR_CHAR) !== -1
       let blockHasPercent = percentEnabled && blockContent.indexOf(PERCENT_MARKER) !== -1
@@ -1628,7 +1647,10 @@ const compileInlineTokenRunner = (runtime, htmlEnabled, percentClass) => {
           ) {
             childHasManualMarker = true
           }
-          if (token.type === 'text' && typeof token.content === 'string') {
+          if (token.type === INLINE_COMMENT) {
+            if (token.markup === STAR_CHAR) blockHasStar = true
+            if (token.markup === PERCENT_MARKER) blockHasPercent = true
+          } else if (token.type === 'text' && typeof token.content === 'string') {
             if (starEnabled && !blockHasStar && token.content.indexOf(STAR_CHAR) !== -1) blockHasStar = true
             if (percentEnabled && !blockHasPercent && token.content.indexOf(PERCENT_MARKER) !== -1) blockHasPercent = true
             if (rubyEnabled && !blockHasRuby && token.content.indexOf(RUBY_MARK_CHAR) !== -1) blockHasRuby = true
@@ -1660,7 +1682,7 @@ const compileInlineTokenRunner = (runtime, htmlEnabled, percentClass) => {
       const blockHasCommentMarker = blockHasStar || blockHasPercent
       let wrapParagraph = ''
       if (paragraphMode && blockHasCommentMarker) {
-        wrapParagraph = prepareCommentParagraph(state, i, children, runtime)
+        wrapParagraph = prepareCommentParagraph(state, i, children, runtime, report)
         if (children.__starCommentParagraphDelete || children.__percentCommentParagraphDelete) continue
       }
 
@@ -1670,16 +1692,19 @@ const compileInlineTokenRunner = (runtime, htmlEnabled, percentClass) => {
       const markStarLine = starLineEnabled && blockHasStar
       const markPercentLine = percentLineEnabled && blockHasPercent
       const lineCandidate = (markStarLine || markPercentLine) && !isIgnoredCommentLineToken(blockToken)
-      const sourceLineBreakCount = lineCandidate ? countStringLineBreaks(blockContent) : 0
       let wrapLines = false
-      if (lineCandidate && hasReliableInlineLineBoundaries(sourceLineBreakCount, children, softbreaks)) {
+      if (lineCandidate) {
+        const opaqueBreaks = countOpaqueLineBreaks(blockContent, children, softbreaks)
         // Use the live block maps, including any updated by earlier core rules.
-        if (ignoredLines === undefined && blockToken.map) ignoredLines = collectIgnoredCommentLines(tokens)
-        wrapLines = markCommentLinesGlobal(
-          blockToken, markStarLine, starDeleteEnabled, markPercentLine, percentDeleteEnabled,
-          sourceLineBreakCount !== 0, softbreaks, ignoredLines,
-        )
+        const reportLines = report && ((markStarLine && starDeleteEnabled) || (markPercentLine && percentDeleteEnabled))
+        if (opaqueBreaks >= 0 || reportLines) {
+          if (ignoredLines === undefined && blockToken.map) ignoredLines = collectIgnoredCommentLines(tokens)
+          wrapLines = markCommentLinesGlobal(
+            blockToken, runtime, softbreaks, opaqueBreaks, ignoredLines, reportLines ? report : null, evidence,
+          )
+        }
       }
+      if (evidence && evidence.pairs) reportSkippedPairs(report, blockToken, evidence, hasSurvivingMarker)
       if (blockHasManualFigureReference) {
         convertManualFigureReferences(
           children,
@@ -1692,7 +1717,13 @@ const compileInlineTokenRunner = (runtime, htmlEnabled, percentClass) => {
 
       for (let j = 0; j < children.length; j++) {
         const token = children[j]
-        if (!token || token.hidden) continue
+        if (!token) continue
+        // Restore live children even when a core rule cloned the tokens.
+        if (token.type === INLINE_COMMENT && token.meta && token.meta.__rendererInlineGenerated) {
+          token.type = 'html_inline'
+          continue
+        }
+        if (token.hidden) continue
         if (token.type === 'text') {
           let content = token.content
           if (typeof content !== 'string') {
@@ -1704,103 +1735,62 @@ const compileInlineTokenRunner = (runtime, htmlEnabled, percentClass) => {
           const hasRubyMarker = rubyEnabled && content.indexOf(RUBY_MARK_CHAR) !== -1
           const hasStarMarker = htmlEnabled && starInlineEnabled && content.indexOf(STAR_CHAR) !== -1
           const hasPercentMarker = htmlEnabled && percentInlineEnabled && content.indexOf(PERCENT_MARKER) !== -1
+          const normalizeEscapes = blockHasCommentMarker && !(token.meta && token.meta.__sentinelNormalized)
           if (!hasRubyMarker && !hasStarMarker && !hasPercentMarker) {
-            // No length-changing transform can run in this branch, so escaped
-            // sentinels can be restored immediately without stale offsets.
-            if (blockHasCommentMarker) {
+            if (normalizeEscapes) {
               const normalized = normalizeEscapeSentinels(content, token, starEnabled, percentEnabled)
               if (normalized !== content) token.content = normalized
             }
             continue
           }
 
-          const htmlFlags = getHtmlEntityFlags(content)
-          const rawAnglesNeeded = (htmlFlags & (HTML_ENTITY_LT | HTML_ENTITY_GT)) !== 0
-          let rebuilt = content
-          let mutated = false
-          let forceHtmlInline = false
-          let rawAnglesMasked = false
-
-          if (rawAnglesNeeded) {
-            const masked = maskRawHtmlAngles(rebuilt)
-            if (masked !== rebuilt) {
-              rebuilt = masked
-              rawAnglesMasked = true
-            }
-          }
-
-          const htmlFlagsForEscape = rawAnglesNeeded
-            ? (htmlFlags & (HTML_ENTITY_AMP | HTML_ENTITY_QUOT))
-            : htmlFlags
-          const needsEscape = htmlFlagsForEscape !== 0
+          const rawAngles = content.includes('<') || content.includes('>')
+          const needsEscape = content.includes('&') || content.includes('"')
+          let rebuilt = rawAngles ? maskRawHtmlAngles(content) : content
+          let emitHtml = rawAngles || needsEscape
 
           if (hasRubyMarker) {
-            if (!htmlEnabled && rawAnglesMasked) {
-              const restoredRubyTags = restoreMaskedRubyTags(rebuilt)
-              if (restoredRubyTags !== rebuilt) {
-                rebuilt = restoredRubyTags
-                mutated = true
-                forceHtmlInline = true
-              }
-            }
-            const hasRubyWrapper = htmlEnabled ? detectRubyWrapper(children, j) : false
+            if (!htmlEnabled && rawAngles) rebuilt = restoreMaskedRubyTags(rebuilt)
+            const hasRubyWrapper = htmlEnabled && detectRubyWrapper(children, j)
             const insidePairedRuby = !!(token.meta && token.meta.__pairedRubyHtmlDepth)
             if (!insidePairedRuby || hasRubyWrapper) {
               const converted = convertRubyKnown(rebuilt, hasRubyWrapper)
-              if (converted !== rebuilt) {
-                rebuilt = converted
-                mutated = true
-              }
+              if (converted !== rebuilt) emitHtml = true
+              rebuilt = converted
             }
           }
-          // Ruby expansion can change every later source index in this token.
-          // Normalize escape sentinels afterward so forced-escaped marker
-          // positions are recorded against the string consumed below.
-          if (blockHasCommentMarker) {
-            rebuilt = normalizeEscapeSentinels(rebuilt, token, starEnabled, percentEnabled)
+          // Resolve escapes against the text each scanner receives. Ruby can
+          // shift both markers, and a star pair can still shift a later %%.
+          const deferPercent = hasStarMarker && hasPercentMarker
+          if (normalizeEscapes) {
+            rebuilt = normalizeEscapeSentinels(rebuilt, token, starEnabled, percentEnabled && !deferPercent)
           }
           if (hasStarMarker) {
             const converted = convertInlineCommentSegment(
-              rebuilt, STAR_CHAR, starOpenTag, token.meta && token.meta.__forceEscapedStars,
+              rebuilt, STAR_CHAR, starOpenTag, token.meta && token.meta.__forceEscapedStars, hasPercentMarker,
             )
-            if (converted !== rebuilt) mutated = true
+            if (converted !== rebuilt) emitHtml = true
             rebuilt = converted
           }
           if (hasPercentMarker) {
+            if (normalizeEscapes && deferPercent) rebuilt = normalizeEscapeSentinels(rebuilt, token, false, true)
             const converted = convertInlineCommentSegment(
               rebuilt, PERCENT_MARKER, percentOpenTag, token.meta && token.meta.__forceEscapedPercents,
             )
-            if (converted !== rebuilt) mutated = true
-            rebuilt = converted
+            if (converted !== rebuilt) emitHtml = true
+            rebuilt = deferPercent && starDeleteEnabled ? converted.replace(/<>/g, '') : converted
           }
 
-          if (needsEscape) {
-            forceHtmlInline = true
-            const escaped = escapeInlineHtml(rebuilt, htmlFlagsForEscape)
-            if (escaped !== rebuilt) {
-              rebuilt = escaped
-              mutated = true
-            }
-          }
-          if (rawAnglesMasked) {
-            const restored = restoreRawHtmlAngles(rebuilt)
-            if (restored !== rebuilt) {
-              rebuilt = restored
-              mutated = true
-              forceHtmlInline = true
-            }
-          }
-          if (mutated || forceHtmlInline) {
+          if (needsEscape) rebuilt = escapeInlineHtml(rebuilt)
+          if (rawAngles) rebuilt = restoreRawHtmlAngles(rebuilt)
+          if (emitHtml) {
             token.type = 'html_inline'
             token.tag = ''
             token.nesting = 0
             token.meta = token.meta || {}
             token.meta.__rendererInlineGenerated = true
-            token.content = rebuilt
-          } else if (rebuilt !== token.content) {
-            token.content = rebuilt
           }
-          continue
+          if (rebuilt !== token.content) token.content = rebuilt
         }
       }
       if (wrapParagraph || wrapLines) {
@@ -1824,7 +1814,9 @@ const convertInlineTokens = (runtime, percentClass) => {
     const htmlEnabled = !!(state.md && state.md.options && state.md.options.html)
     const key = htmlEnabled ? 1 : 0
     if (!runners[key]) runners[key] = compileInlineTokenRunner(runtime, htmlEnabled, percentClass)
-    runners[key](state)
+    if (runtime.commentDeleteDiagnostics) {
+      runWithDeleteDiagnostics(state, runners[key], runtime.commentDeleteDiagnostics)
+    } else runners[key](state)
   }
 }
 
@@ -1832,7 +1824,7 @@ function rendererInlineText (md, option = {}) {
   if (md.__rendererInlineTextInstalled) return
   const opt = normalizeSharedOptions(option)
   const runtime = createRuntimePlan(opt)
-  if (!runtime.anyEnabled) {
+  if (!runtime.anyEnabled && !opt.commentDeleteDiagnostics) {
     md.__rendererInlineTextInstalled = true
     return
   }
@@ -1862,6 +1854,9 @@ function rendererInlineText (md, option = {}) {
   if (starLineEnabled || percentLineEnabled) {
     ensureCommentLineCores(md, starLineEnabled, percentLineEnabled)
   }
+  if ((runtime.starInlineEnabled && !starDeleteEnabled) || (runtime.percentInlineEnabled && !percentDeleteEnabled)) {
+    md.core.ruler.after('inline', 'inline_comment_leaves', exposeInlineComments)
+  }
   if (needsParagraphSupport) {
     ensureParagraphWrapperCore(md)
   }
@@ -1872,12 +1867,16 @@ function rendererInlineText (md, option = {}) {
       createEscapeMetaInlineRule(starEnabled, percentEnabled),
     )
   }
+  const rejectDelete = opt.commentDeleteDiagnostics
+    ? installDeleteTracker(md, runtime, isInlinePreparseInsideRawHtml)
+    : null
   if (inlinePreparseEnabled) {
     // Preserve the existing rule name as a compatibility anchor even though
     // the shared preparse now also recognizes figure references.
     md.inline.ruler.before('text', 'star_percent_comment_preparse', createInlinePreparseRule(runtime, {
       starDeleteMode: starDeleteEnabled,
       percentDeleteMode: percentDeleteEnabled,
+      rejectDelete,
       percentClass,
       processLiteralSegment: inlineCommentPreparseEnabled ? createLiteralSegmentProcessor(md) : null,
     }))
@@ -1885,6 +1884,11 @@ function rendererInlineText (md, option = {}) {
 
   if (coreTransformEnabled) {
     safeCoreRule(md, 'inline_ruler_convert', convertInlineTokens(runtime, percentClass))
+  } else if (opt.commentDeleteDiagnostics) {
+    // Even an empty configuration must clear results in a reused env.
+    md.core.ruler.after('inline', 'comment_delete_diagnostics', (state) => {
+      if (state.env) state.env.rendererInlineTextDiagnostics = []
+    })
   }
   md.__rendererInlineTextInstalled = true
 }
