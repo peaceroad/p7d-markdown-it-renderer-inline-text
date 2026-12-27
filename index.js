@@ -42,6 +42,8 @@ const JOIN_GUARD_SPACE = 'renderer_inline_spacing'
 const COMMENT_LINE_SOFTBREAKS = Symbol('commentLineSoftbreaks')
 const COMMENT_LINE_RECHECK = Symbol('commentLineRecheck')
 const COMMENT_LINE_CUTS = Symbol('commentLineCuts')
+const COMMENT_ATTR_BLOCKS = Symbol('commentAttrBlocks')
+const COMMENT_ATTR_LINES = Symbol('commentAttrLines')
 const PARAGRAPH_WRAPPER_ADJUST_NEEDED = Symbol('paragraphWrapperAdjustNeeded')
 const BREAK_SPACING_REGEXP = /^[^\S\r\n]+$/
 const STAR_COMMENT_OPEN_TAG = '<span class="' + DEFAULT_STAR_CLASS + '">'
@@ -322,12 +324,60 @@ const ensureCoreRuleOrder = (ruler) => {
   }
 }
 
-const patchCoreRulerOrderGuard = (md) => {
+// attrs can remove a final softbreak and its attribute line without
+// changing inline.content. Observe that edit only during the delegate's
+// pass, including when its filters reject every attribute.
+const observeAttributeLines = (ruler) => {
+  ruler.before('curly_attributes', 'comment_line_before_attrs', (state) => {
+    const blocks = state[COMMENT_ATTR_BLOCKS]
+    if (!blocks) return
+    const softbreaks = state[COMMENT_LINE_SOFTBREAKS]
+    // Usually only a few blocks contain tracked breaks. Fall back to the
+    // live stream if an intervening rule moved or replaced those blocks.
+    const stable = blocks.every(({ index, block }) => state.tokens[index] === block)
+    const candidates = stable ? blocks : state.tokens
+    // Reuse the candidate list. The write index never overtakes the read index.
+    let count = 0
+    for (const candidate of candidates) {
+      const block = stable ? candidate.block : candidate
+      if (block.type !== 'inline' || !block.children) continue
+      const children = block.children
+      const end = children.length - 2
+      if (end < 1 || children[end]?.type !== 'softbreak' || !softbreaks.has(children[end])
+        || children[end + 1]?.type !== 'text') continue
+      blocks[count++] = { block, first: children[0], end, boundary: children[end], tail: children[end + 1] }
+    }
+    blocks.length = count
+  })
+  ruler.after('curly_attributes', 'comment_line_after_attrs', (state) => {
+    const lines = state[COMMENT_ATTR_BLOCKS]
+    if (!lines) return
+    // Inline attributes on code or images may remove other text tokens
+    // in the same pass. Verify the actual terminal pair by identity.
+    // Upstream slices the array, while the fork splices it in place.
+    for (const { block, first, end, boundary, tail } of lines) {
+      const children = block.children
+      if (children && children[0] === first && children.length <= end
+        && !children.includes(boundary) && !children.includes(tail)) {
+        const consumed = state[COMMENT_ATTR_LINES] ??= new WeakSet()
+        consumed.add(block)
+      }
+    }
+    state[COMMENT_ATTR_BLOCKS] = undefined
+  })
+}
+
+const patchCoreRulerOrderGuard = (md, trackLines) => {
   if (!md || !md.core || !md.core.ruler) return
   if (md.__coreRulerOrderGuardPatched) return
   md.__coreRulerOrderGuardPatched = true
   const ruler = md.core.ruler
 
+  let observingAttrs = false
+  const installAttrsObserver = () => {
+    observeAttributeLines(ruler)
+    observingAttrs = true
+  }
   const wrapMutator = (methodName) => {
     const original = ruler[methodName]
     if (typeof original !== 'function') return
@@ -345,7 +395,15 @@ const patchCoreRulerOrderGuard = (md) => {
         && ruler.__rules__ && ruler.__rules__.some(rule => rule.name === 'comment_line_delete')) {
         args[0] = 'comment_line_delete'
       }
+      // Keep other integrations outside the observation window.
+      if (observingAttrs && args[0] === 'curly_attributes') {
+        if (methodName === 'before') args[0] = 'comment_line_before_attrs'
+        if (methodName === 'after') args[0] = 'comment_line_after_attrs'
+      }
       const result = original.apply(this, args)
+      if (trackLines && !observingAttrs && methodName === 'before' && args[1] === 'curly_attributes') {
+        installAttrsObserver()
+      }
       ensureCoreRuleOrder(ruler)
       return result
     }
@@ -355,6 +413,7 @@ const patchCoreRulerOrderGuard = (md) => {
   wrapMutator('after')
   wrapMutator('before')
   wrapMutator('at')
+  if (trackLines && ruler.__rules__?.some(rule => rule.name === 'curly_attributes')) installAttrsObserver()
   ensureCoreRuleOrder(ruler)
 }
 
@@ -758,22 +817,23 @@ const createInlinePreparseRule = (runtime, { percentClass, processLiteralSegment
 
 // strong-ja can move cjk_breaks ahead of linkify and text_join after
 // installation. Ruler mutations and enable/disable invalidate this cache.
-const cjkOrderCache = new WeakMap()
-const getCjkOrder = (ruler) => {
+const coreOrderCache = new WeakMap()
+const getCoreOrder = (ruler) => {
   const key = ruler.__cache__
-  const cached = key && cjkOrderCache.get(key)
+  const cached = key && coreOrderCache.get(key)
   if (cached) return cached
   let cjk = false
   let beforeJoin = false
-  const order = { exposePairs: false, protectJoin: false }
+  const order = { exposePairs: false, protectJoin: false, trackAttrs: false }
   for (const rule of ruler.__rules__ || []) {
     if (!rule.enabled) continue
     if (rule.name === 'cjk_breaks') cjk = true
+    else if (rule.name === 'curly_attributes') order.trackAttrs = true
     else if (rule.name === 'comment_line_before_join') beforeJoin = cjk
     else if (rule.name === 'comment_line_successors') order.protectJoin = beforeJoin
     else if (rule.name === 'inline_ruler_convert') order.exposePairs = cjk
   }
-  if (key) cjkOrderCache.set(key, order)
+  if (key) coreOrderCache.set(key, order)
   return order
 }
 
@@ -781,7 +841,7 @@ const getCjkOrder = (ruler) => {
 // pair as one visible element, with its delimiter for silent source probes.
 // Direct inline.parse calls and image descriptions stay html_inline.
 const exposeInlineComments = (state) => {
-  if (!getCjkOrder(state.md.core.ruler).exposePairs || !state.src || !state.src.includes('\n')
+  if (!getCoreOrder(state.md.core.ruler).exposePairs || !state.src || !state.src.includes('\n')
     || (!state.src.includes(STAR_CHAR) && !state.src.includes(PERCENT_MARKER))) return
   for (const block of state.tokens) {
     if (!block || block.type !== 'inline' || !block.children
@@ -962,10 +1022,10 @@ const countEmbeddedLineBreaks = (token) => isJoinableText(token) || token.type =
 
 // A negative result means some original boundaries cannot be accounted
 // for. Zero lets the line scan skip the second pass over token contents.
-const countOpaqueLineBreaks = (source, tokens, softbreaks) => {
+const countOpaqueLineBreaks = (source, tokens, softbreaks, consumedLine) => {
   const sourceBreakCount = countStringLineBreaks(source)
-  if (!sourceBreakCount) return 0
-  let tokenBreakCount = 0
+  if (!sourceBreakCount) return consumedLine ? -1 : 0
+  let tokenBreakCount = consumedLine ? 1 : 0
   let opaque = 0
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]
@@ -1045,9 +1105,9 @@ const deleteCommentLine = (tokens, start, end, preserveStructure) => {
   const beforeIdx = start - 1
   // A noninitial range always starts after its logical break. A preceding
   // deletion may already have consumed it, in which case use the next break.
-  if (beforeIdx >= 0 && !tokens[beforeIdx].hidden) {
+  if (beforeIdx >= 0 && !tokens[beforeIdx].hidden && tokens[beforeIdx].type !== 'footnote_space') {
     suppressInlineTokenOutput(tokens[beforeIdx])
-  } else if (tokens[end]) {
+  } else if (tokens[end] && tokens[end].type !== 'footnote_space') {
     suppressInlineTokenOutput(tokens[end])
   }
 }
@@ -1123,14 +1183,19 @@ const markCommentLinesGlobal = (
   const entries = !reliable && evidence && evidence.lines
   const starts = entries && indexParsedLines(entries, firstLine !== null && block.content)
   const { starLineEnabled, percentLineEnabled, starDeleteEnabled, percentDeleteEnabled } = runtime
+  // footnote-here inserts labels and backlinks after attrs. Keep both
+  // generated edges out of the source line, including their separators.
+  const start = tokens[0]?.type === 'footnote_anchor' && tokens[1]?.type === 'footnote_space' ? 2 : 0
+  const end = tokens[tokens.length - 2]?.type === 'footnote_space' && tokens[tokens.length - 1]?.type === 'html_inline'
+    ? tokens.length - 2 : tokens.length
   let line = 0
-  let lineStart = 0
+  let lineStart = start
   let needsWrappers = false
   let shifted = false
-  while (lineStart < tokens.length) {
+  while (lineStart < end) {
     let lineEnd = lineStart
     let opaqueLineBreakCount = 0
-    while (lineEnd < tokens.length) {
+    while (lineEnd < end) {
       const token = tokens[lineEnd]
       if (isLineBreakToken(token, softbreaks)) break
       const observed = starts && starts.get(token)
@@ -1185,6 +1250,11 @@ const markCommentLinesGlobal = (
     lineStart = lineEnd + 1
     shifted = nextShifted
   }
+  if (tokens.__commentLineDeleteApplied && (start || end < tokens.length)
+    && findFirstVisibleTokenIndex(tokens, start, end) < 0) {
+    // With no body left, at most one space separates two generated links.
+    suppressInlineTokenOutput(tokens[start ? 1 : end])
+  }
   // A lost break is only evidence of a skipped deletion if the original
   // marker still occurs in the surviving text.
   if (starts && starts.size) {
@@ -1198,6 +1268,9 @@ const markCommentLinesGlobal = (
 
 const ensureCommentLineCores = (md, markStar, markPercent) => {
   if (!md || !md.core || !md.core.ruler) return
+  // Opt into separate label and backlink spacing in footnote-here.
+  // Its normal text separators would merge with the source in text_join.
+  if (md.renderer?.rules) md.renderer.rules.footnote_space ??= () => ' '
   const ruler = md.core.ruler
   const prepareCommentLines = (state) => {
     // Both rule names share this pass. Null means it ran without finding
@@ -1209,7 +1282,8 @@ const ensureCommentLineCores = (md, markStar, markPercent) => {
     const scanPercent = markPercent && state.src.indexOf(PERCENT_MARKER) !== -1
     if (!scanStar && !scanPercent && !state.src.includes('&')) return
 
-    const { protectJoin } = getCjkOrder(ruler)
+    const { protectJoin, trackAttrs } = getCoreOrder(ruler)
+    const collectAttrs = trackAttrs && !state.inlineMode
     let softbreaks = null
     for (let i = 0; i < state.tokens.length; i++) {
       const token = state.tokens[i]
@@ -1235,9 +1309,11 @@ const ensureCommentLineCores = (md, markStar, markPercent) => {
       // The break survives linkify and text_join, but its successor can
       // be replaced when a link splits text or a character reference joins it.
       let recheck = false
+      let hasSoftbreak = false
       for (let j = 0; j < children.length; j++) {
         const child = children[j]
         if (!child || child.type !== 'softbreak') continue
+        hasSoftbreak = true
         // A decoded entity may supply a marker or a newline. Remember
         // which breaks are genuine even when no literal marker was found.
         if (!candidate) {
@@ -1249,6 +1325,10 @@ const ensureCommentLineCores = (md, markStar, markPercent) => {
         if (!recheck) {
           recheck = protectJoin || (isJoinableText(next) && (md.options.linkify || isJoinableText(children[j + 2])))
         }
+      }
+      if (collectAttrs && hasSoftbreak) {
+        const attrBlocks = state[COMMENT_ATTR_BLOCKS] ??= []
+        attrBlocks.push({ index: i, block: token })
       }
       if (recheck) {
         if (!state[COMMENT_LINE_RECHECK]) state[COMMENT_LINE_RECHECK] = { blocks: [], protectJoin }
@@ -1668,7 +1748,8 @@ const compileInlineTokenRunner = (runtime, htmlEnabled, percentClass) => {
       const children = blockToken.children
       const cuts = blockToken[COMMENT_LINE_CUTS]
       if (cuts) blockToken[COMMENT_LINE_CUTS] = undefined
-      if (!children || !children.length) {
+      if (!children || !children.length
+        || (cuts && children.length === 1 && children[0].type === 'text' && children[0].content === '')) {
         if (cuts && children && tokens[i - 1] && tokens[i - 1].type === 'paragraph_open') {
           children.__hideCommentParagraph = true
           state[PARAGRAPH_WRAPPER_ADJUST_NEEDED] = true
@@ -1751,7 +1832,8 @@ const compileInlineTokenRunner = (runtime, htmlEnabled, percentClass) => {
       const lineCandidate = (markStarLine || markPercentLine) && !isIgnoredCommentLineToken(blockToken)
       let wrapLines = false
       if (lineCandidate) {
-        const opaqueBreaks = countOpaqueLineBreaks(blockContent, children, softbreaks)
+        const consumedLine = state[COMMENT_ATTR_LINES]?.has(blockToken)
+        const opaqueBreaks = countOpaqueLineBreaks(blockContent, children, softbreaks, consumedLine)
         // Use the live block maps, including any updated by earlier core rules.
         const reportLines = report && ((markStarLine && starDeleteEnabled) || (markPercentLine && percentDeleteEnabled))
         if (opaqueBreaks >= 0 || reportLines) {
@@ -1905,7 +1987,7 @@ function rendererInlineText (md, option = {}) {
     || (percentDeleteEnabled && (percentParagraphEnabled || percentLineEnabled))
     || starParagraphClassEnabled || percentParagraphClassEnabled
   if (coreTransformEnabled) {
-    patchCoreRulerOrderGuard(md)
+    patchCoreRulerOrderGuard(md, starLineEnabled || percentLineEnabled)
   }
 
   if (starLineEnabled || percentLineEnabled) {

@@ -8,6 +8,7 @@ import mdRendererInlineText from '../index.js'
 import { runOptionAssertions } from './option-assertions.js'
 import { runCommentDeleteAssertions } from './comment-delete-assertions.js'
 import { runSourceLineAssertions } from './source-line-assertions.js'
+import { runAttrsAssertions } from './attrs-assertions.js'
 import { runAnalyzerAssertions } from './analyzer-assertions.js'
 import { fileURLToPath } from 'url'
 
@@ -396,5 +397,6 @@ runOptionAssertions({ mdit, cjkBreaks, figureWithPCaption, strongJa, mdRendererI
 runCommentDeleteAssertions({ mdit, cjkBreaks, mdRendererInlineText })
 runSourceLineAssertions({ mdit, mdRendererInlineText })
 runAnalyzerAssertions({ mdit, mdRendererInlineText })
+runAttrsAssertions({ mdit, cjkBreaks, strongJa, mdRendererInlineText })
 
 console.log('All tests passed.')

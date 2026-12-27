@@ -13,8 +13,8 @@ export const runCjkLineAssertions = ({ mdit, cjkBreaks, strongJa, mdRendererInli
     { either: true, normalizeSoftBreaks: true },
   ]
 
-  // cgm configures strong-ja to move an installed cjk_breaks ahead of
-  // postprocessing. In that order linkify and text_join still run later.
+  // This optional strong-ja order runs CJK before linkify and text_join.
+  // The attrs integration suite covers cgm's later CJK pass.
   for (const order of ['crs', 'csr', 'rcs', 'rsc', 'scr', 'src']) {
     const create = (options, spaceAfterPunctuation = 'full') => {
       const md = mdit({ html: true, linkify: true })

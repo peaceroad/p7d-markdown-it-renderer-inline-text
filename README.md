@@ -606,14 +606,24 @@ Output:
 </div>
 ```
 
+### Optional attributes
+
+Register one of `@peaceroad/markdown-it-attrs` or `markdown-it-attrs` in either order with this plugin. The selected package parses and filters the attributes. The analyzer reports ranges in the original Markdown.
+
+- In `漢字《かんじ》  {.note}`, the paragraph gets `note` and one space remains after the ruby.
+- In `**図1**{.ref #fig}`, manual figure conversion keeps the ID and adds the figure class alongside `ref`.
+- For a final attribute line after a soft break, line mode accounts for the break consumed by attrs. A hard break stays visible. For example, `★注\n本文\n{.note}` in star line deletion mode leaves `<p class="note">本文</p>`.
+- With strong-ja and CJK, use `coreRulesBeforePostprocess: []` to let attrs see the original line breaks. A decoded marker after an untraceable break may still trigger a skipped-deletion diagnostic.
+
 ### markdown-it Compatibility
 
-- Tested with `markdown-it` 14.3.0, 15.0.0, and 15.1.1.
+- Tested with `markdown-it` 14.3.0, 15.0.0, 15.1.1, and 15.2.1.
 - The renderer filters literal comment lines before inline parsing. Inline preparse handles paired comments and automatic figure references. The final core pass handles ruby, line decoration, late markers, paragraph comments, and manual figure references. It may rewrite `text` tokens to `html_inline`.
 - If another plugin expects raw `text` only, run that plugin earlier or support `html_inline`.
 - With `@peaceroad/markdown-it-cjk-breaks-mod` in either plugin order, `starCommentLine` and `percentCommentLine` follow the original editor lines even when the rendered text joins them. For example, deleting the first line of `★備考\n本文です。` leaves `<p>本文です。</p>`. Decoration wraps only `★備考` and preserves CJK spacing.
-- Line comments also work when `@peaceroad/markdown-it-strong-ja` uses `coreRulesBeforePostprocess: ['cjk_breaks']`. The plugin keeps the original breaks separate while markdown-it turns URLs into links and joins adjacent text.
-- With CJK breaks 0.2.1, a decorated inline pair counts as one visible element for punctuation spacing. With `either: true` and `spaceAfterPunctuation: 'half'`, `注意！\n★注★` gets a space before the span. In `注意！★注★\n次`, the span separates the punctuation from the break, so no space is added. The same applies to `%%` pairs.
+- Line comments also support the optional early CJK pass with `coreRulesBeforePostprocess: ['cjk_breaks']`. The plugin protects original breaks while markdown-it turns URLs into links and joins adjacent text.
+- With `@peaceroad/markdown-it-footnote-here` 0.9.0 or later, line mode keeps note labels and backlinks outside comment spans and preserves them on deletion. It uses any existing `footnote_space` renderer.
+- With CJK breaks 0.2.2, a decorated inline pair counts as one visible element for punctuation spacing. With `either: true` and `spaceAfterPunctuation: 'half'`, `注意！\n★注★` gets a space before the span. In `注意！★注★\n次`, the span separates the punctuation from the break, so no space is added. The same applies to `%%` pairs.
 - CJK spacing applies to the surviving lines. For example, `前文！\n★備考\n本文` becomes `前文！ 本文` with `either: true` and `spaceAfterPunctuation: 'half'`. Line decoration and late deletions track soft breaks that become empty text or whitespace. If a plugin merges lines or replaces a break with unrecognized text, these operations can be skipped.
 - A character reference such as `&#10;` can produce a newline in the output. It does not start a new comment line in the Markdown source. For example, `前文&#10;★公開` keeps `★公開` in line mode.
 - Line mode ignores formatting newlines in `math_inline` output. With `@peaceroad/markdown-it-math-tex-to-mathml` 0.3.4, literal line deletion works with single-line and multiline formulas in formatted MathML, compact MathML and SVG. A formula that hides a source newline can still prevent decoration or deletion of a decoded marker.
