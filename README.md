@@ -39,6 +39,8 @@ console.log(md.render('詳細は **図A.1** を参照してください。'))
 // <p>詳細は <span class="f-ref">図A.1</span> を参照してください。</p>
 ```
 
+For classes, IDs and other attributes in Markdown, see [Optional attributes](#optional-attributes).
+
 ## Ruby Syntax
 
 Ruby conversion is based on:
@@ -608,12 +610,27 @@ Output:
 
 ### Optional attributes
 
-Register one of `@peaceroad/markdown-it-attrs` or `markdown-it-attrs` in either order with this plugin. The selected package parses and filters the attributes. The analyzer reports ranges in the original Markdown.
+This plugin works without attrs. For Markdown attributes, install upstream `markdown-it-attrs` or the `@peaceroad/markdown-it-attrs` fork in your application. Register just one, before or after this plugin. If your parser already uses attrs, keep that registration.
+
+```js
+import mdit from 'markdown-it'
+import attrs from 'markdown-it-attrs'
+import rendererInlineText from '@peaceroad/markdown-it-renderer-inline-text'
+
+const md = mdit().use(attrs).use(rendererInlineText, { ruby: true, figureReference: true })
+```
+
+To use the fork, change the `attrs` import to `@peaceroad/markdown-it-attrs`. The selected package parses and filters attributes. The analyzer reports ranges in the original Markdown.
 
 - In `漢字《かんじ》  {.note}`, the paragraph gets `note` and one space remains after the ruby.
 - In `**図1**{.ref #fig}`, manual figure conversion keeps the ID and adds the figure class alongside `ref`.
 - For a final attribute line after a soft break, line mode accounts for the break consumed by attrs. A hard break stays visible. For example, `★注\n本文\n{.note}` in star line deletion mode leaves `<p class="note">本文</p>`.
 - With strong-ja and CJK, use `coreRulesBeforePostprocess: []` to let attrs see the original line breaks. A decoded marker after an untraceable break may still trigger a skipped-deletion diagnostic.
+
+**Differences between upstream `markdown-it-attrs` 5.0.1 and the fork `@peaceroad/markdown-it-attrs` 5.0.1-p7d.2**
+
+- For `*e*{title="a}b"} next`, both packages set the `title` of `<em>` to `a}b`. Upstream also leaves `b"}` before `next`. The fork leaves only the space and `next` after the emphasis.
+- Use `md.render('Body\n{.note}')` to apply the class to a paragraph. With `md.renderInline('Body\n{.note}')`, there is no paragraph to receive the class. Both packages keep the two lines as text. Upstream also reports a transform error through `errorHandler` or the console. The fork handles this case without an error.
 
 ### markdown-it Compatibility
 
