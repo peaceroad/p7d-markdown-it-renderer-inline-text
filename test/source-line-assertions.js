@@ -21,7 +21,23 @@ export const runSourceLineAssertions = ({ mdit, mdRendererInlineText }) => {
       for (const br of ['  ', '\\']) {
         assert.equal(md.render('前文' + br + inside + '本文'), '<p>前文<br>\n本文</p>\n')
         assert.equal(md.render('前文\n' + note + br + '\n本文'), '<p>前文\n本文</p>\n')
+        assert.equal(md.render('本文' + br + '\n' + note), '<p>本文</p>\n')
       }
+      // Only an unpaired backslash directly before the removed newline
+      // marks a hard break. Keep literal pairs for the host to decode.
+      for (const count of [2, 3, 4, 5]) {
+        const src = '本文' + '\\'.repeat(count) + '\r\n' + note + '\n' + other + '追記'
+        const block = md.parse(src, {}).find(token => token.type === 'inline')
+        const pairCount = Math.floor(count / 2)
+        assert.equal(block.content, '本文' + '\\'.repeat(pairCount * 2))
+        assert.deepEqual(block.map, [0, 3])
+        assert.equal(md.render(src), '<p>本文' + '\\'.repeat(pairCount) + '</p>\n')
+      }
+      for (const space of [' ', '  ', '\t']) {
+        assert.equal(md.render('本文\\' + space + '\n' + note), '<p>本文\\</p>\n')
+      }
+      assert.equal(md.render('本文\\  ' + inside + '続き'), '<p>本文\\<br>\n続き</p>\n')
+      assert.equal(md.render('- 本文\\\n  ' + note + '\n- 次'), '<ul>\n<li>本文</li>\n<li>次</li>\n</ul>\n')
       assert.equal(md.render(note + '\n   前文' + inside + '本文'), '<p>前文\n本文</p>\n')
       assert.equal(md.render(note + '\n　' + note), '<p>　' + note + '</p>\n')
       assert.equal(md.render('前文\r\n\t' + note + '\r\n本文'), '<p>前文\n本文</p>\n')
@@ -52,6 +68,10 @@ export const runSourceLineAssertions = ({ mdit, mdRendererInlineText }) => {
       assert.equal(paragraphs.render(note + '\n' + other + '公開\n本文'), '<p>' + other + '公開\n本文</p>\n')
     }
     const plain = mdit({ html })
+    md.disable('escape')
+    assert.equal(md.render('本文\\\n★注'), '<p>本文\\</p>\n')
+    md.enable('escape')
+    assert.equal(md.render('本文\\\n%%注'), '<p>本文</p>\n')
     const blocks = ['~~~\n★公開\n%%公開\n~~~', '    ★公開\n    %%公開']
     if (html) blocks.push('<script>\n★公開\n%%公開\n</script>')
     for (const src of blocks) assert.equal(md.render(src), plain.render(src))

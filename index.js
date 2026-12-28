@@ -1135,10 +1135,15 @@ const ensureCommentSourceCore = (md, runtime) => {
       if (from < source.length) {
         kept += source.slice(from)
       } else if (kept) {
-        // No following line remains. Drop the final separator and any
-        // trailing hardbreak spaces, preserving interior line endings.
+        // Drop the final separator and its hard break. Check before
+        // trimming spaces: a backslash followed by a space is literal.
         let end = kept.length - 1
-        while (end && (kept[end - 1] === ' ' || kept[end - 1] === '\t')) end--
+        if ((countBackslashesBefore(kept, end) & 1)
+          && md.inline.ruler.__rules__.some(rule => rule.name === 'escape' && rule.enabled)) {
+          end--
+        } else {
+          while (end && (kept[end - 1] === ' ' || kept[end - 1] === '\t')) end--
+        }
         kept = kept.slice(0, end)
       }
       block.content = cuts[0] === 0 ? kept.slice(trimLineStartIndex(kept)) : kept

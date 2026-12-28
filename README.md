@@ -392,6 +392,9 @@ md.render('前文  \n%%編集メモ\n本文')   // '<p>前文<br>\n本文</p>\n'
 - Inline code, math, links and HTML are parsed from the remaining text.
   In `本文 $x+\n★編集メモ\ny$` an inline math plugin sees `$x+\ny$`.
   A hard break on the preceding line survives between two retained lines.
+  If only comment lines follow, the final newline and its hard break marker
+  disappear together. An escaped backslash or a backslash followed by spaces
+  stays literal.
   A hard break on a deleted line disappears with that line.
 - Deletion can leave unmatched markup. For `★<b>非公開\n本文</b>`,
   markdown-it renders `<p>本文</b></p>` with `html: true` and
