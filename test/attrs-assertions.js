@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { lateCommentMarkers } from './late-comment-markers.js'
 import upstreamAttrs from 'markdown-it-attrs'
 import peaceroadAttrs from '@peaceroad/markdown-it-attrs'
 import { createRuntimePlan, scanInlineRanges } from '../src/analyzer.js'
@@ -25,6 +26,19 @@ export const runAttrsAssertions = ({ mdit, cjkBreaks, strongJa, mdRendererInline
     assert.equal(baseline.renderInline('本文\n{.n}'), '本文\n{.n}')
     const expectedErrors = errors.splice(0)
     assert.equal(expectedErrors.length, attrs === peaceroadAttrs ? 0 : 1)
+
+    for (const first of [false, true]) {
+      const parser = mdit({ html: true })
+      if (first) parser.use(attrs, options)
+      parser.use(mdRendererInlineText, remove)
+      if (!first) parser.use(attrs, options)
+      assert.equal(parser.render('*語*{.n}&#9733;公開&#9733; {.p}'),
+        '<p class="p"><em class="n">語</em>★公開★</p>\n')
+      assert.equal(parser.render('本文&#37;%公開%&percnt; {.p}'), '<p class="p">本文%%公開%%</p>\n')
+      assert.equal(parser.render('本文 {title="\\★"}'), '<p title="★">本文</p>\n')
+      assert.equal(parser.renderInline('[文](x){title="\\%%"}'), '<a href="x" title="%%">文</a>')
+      assert.equal(parser.renderInline('*語*{.n}\\★公開★'), '<em class="n">語</em>★公開★')
+    }
 
     // cgm installs CJK early but leaves its core transform after attrs.
     const make = (order, renderer, filters = {}) => {
@@ -66,23 +80,22 @@ export const runAttrsAssertions = ({ mdit, cjkBreaks, strongJa, mdRendererInline
       assert.equal(decorated.render('★注\n![図](x.jpg){.pic}\n{.n}'),
         '<p class="n">' + star + (cjk ? '' : '\n') + '<img src="x.jpg" alt="図" class="pic"></p>\n')
       assert.equal(decorated.render('%%注\n{.n}'), '<p class="n"><span class="percent-comment">%%注</span></p>\n')
-      assert.equal(decorated.renderInline('★注\n{.n}'), star + (cjk ? '' : '\n') + '{.n}')
+      assert.equal(decorated.renderInline('★注\n{.n}'), '★注' + (cjk ? '' : '\n') + '{.n}')
+      assert.deepEqual(errors.splice(0), cjk ? [] : expectedErrors)
+      const fragments = make(order, { ...lines, commentLineIncludeNonBody: true })
+      assert.equal(fragments.renderInline('★注\n{.n}'), star + (cjk ? '' : '\n') + '{.n}')
       assert.deepEqual(errors.splice(0), cjk ? [] : expectedErrors)
       const filtered = make(order, lines, { allowedAttributes: ['class'], allowedAttributeValues: ['keep'] })
       assert.equal(filtered.render('★注\n{.drop #keep}'), '<p>' + star + '</p>\n')
       const strict = make(order, remove)
+      assert.equal(strict.render('★行\n前★注★[本%%確認%%文](x){.link}\n{.n}'),
+        '<p class="n">前<a href="x" class="link">本文</a></p>\n')
       assert.equal(strict.render('★注\n本文\n{.n}', env), '<p class="n">本文</p>\n')
       assert.equal(strict.render('%%注\n{.n}', env), '')
-      assert.equal(strict.render('&#9733;注\n{.n}', env), '')
+      assert.equal(strict.render('&#9733;注\n{.n}', env), '<p class="n">★注</p>\n')
+      assert.equal(strict.render('本文\n&#9733;注\n{.n}', env),
+        '<p class="n">本文' + (cjk ? '' : '\n') + '★注</p>\n')
       assert.deepEqual(env.rendererInlineTextDiagnostics, [])
-      const decoded = '本文\n&#9733;注\n{.n}'
-      if (cjk) {
-        // An entity-only candidate still cannot authorize edits across a converted break.
-        assert.throws(() => strict.render(decoded, env), { code: 'ERR_COMMENT_DELETE_SKIPPED' })
-        assert.deepEqual(env.rendererInlineTextDiagnostics[0].map, [0, 3])
-      } else {
-        assert.equal(strict.render(decoded, env), '<p class="n">本文</p>\n')
-      }
       assert.equal(strict.render('本文', env), '<p>本文</p>\n')
       assert.deepEqual(env.rendererInlineTextDiagnostics, [])
     }
@@ -113,13 +126,14 @@ export const runAttrsAssertions = ({ mdit, cjkBreaks, strongJa, mdRendererInline
     const note = withNote(lines, true, true)
     assert.equal(note.render('★注\n{.n}'), '<p class="n">[1] ' + star + ' <a href="#ref">↩</a></p>\n')
     assert.equal(note.render('本文\n★注'), '<p>[1] 本文\n' + star + ' <a href="#ref">↩</a></p>\n')
-    const decodedNote = withNote(remove, true, true)
-    for (const body of ['&#9733;注\n本文', '本文\n&#9733;注']) {
-      assert.equal(decodedNote.render(body), '<p>[1] 本文 <a href="#ref">↩</a></p>\n')
+    const late = withNote(remove, true, true).use(lateCommentMarkers)
+    assert.equal(late.render('&#9733;注'), '<p>[1] ★注 <a href="#ref">↩</a></p>\n')
+    for (const body of ['@★注\n本文', '本文\n@★注']) {
+      assert.equal(late.render(body), '<p>[1] 本文 <a href="#ref">↩</a></p>\n')
     }
-    assert.equal(decodedNote.render('&#9733;注'), '<p>[1] <a href="#ref">↩</a></p>\n')
-    assert.equal(withNote(remove, true, false).render('&#9733;注'), '<p>[1]</p>\n')
-    assert.equal(withNote(remove, false, true).render('&#9733;注'), '<p><a href="#ref">↩</a></p>\n')
+    assert.equal(late.render('@★注'), '<p>[1] <a href="#ref">↩</a></p>\n')
+    assert.equal(withNote(remove, true, false).use(lateCommentMarkers).render('@★注'), '<p>[1]</p>\n')
+    assert.equal(withNote(remove, false, true).use(lateCommentMarkers).render('@★注'), '<p><a href="#ref">↩</a></p>\n')
 
     const paragraph = make('ar', { starComment: true, starCommentParagraph: true, starCommentParagraphClass: 'note' })
     assert.equal(paragraph.render('★注 {.n}'), '<p class="n note">★注</p>\n')
@@ -143,17 +157,17 @@ export const runAttrsAssertions = ({ mdit, cjkBreaks, strongJa, mdRendererInline
     assert.equal(toggled.render(mixedBreaks), expected)
     assert.equal(replaced.render(mixedBreaks), expected)
     for (const timing of ['before', 'after']) {
-      const lostTail = make('ra', remove)
+      const lostTail = make('ra', remove).use(lateCommentMarkers)
       lostTail.core.ruler[timing]('curly_attributes', 'drop_unrelated_line', state => {
         state.tokens[1].children.splice(-2)
       })
-      assert.throws(() => lostTail.render('&#9733;注\n本文'), { code: 'ERR_COMMENT_DELETE_SKIPPED' })
+      assert.throws(() => lostTail.render('@★注\n本文'), { code: 'ERR_COMMENT_DELETE_SKIPPED' })
     }
-    const lost = make('ar', remove)
+    const lost = make('ar', remove).use(lateCommentMarkers)
     lost.core.ruler.before('text_join', 'drop_real_break', state => {
       state.tokens[1].children.splice(1, 1)
     })
-    assert.throws(() => lost.render('本文\n&#9733;注\n{.n}'), { code: 'ERR_COMMENT_DELETE_SKIPPED' })
+    assert.throws(() => lost.render('本文\n@★注\n{.n}'), { code: 'ERR_COMMENT_DELETE_SKIPPED' })
     assert.deepEqual(errors, [])
   }
 }

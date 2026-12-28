@@ -7,7 +7,9 @@ import strongJa from '@peaceroad/markdown-it-strong-ja'
 import mdRendererInlineText from '../index.js'
 import { runOptionAssertions } from './option-assertions.js'
 import { runCommentDeleteAssertions } from './comment-delete-assertions.js'
+import { runCommentEntityAssertions } from './comment-entity-assertions.js'
 import { runSourceLineAssertions } from './source-line-assertions.js'
+import { runLineScopeAssertions } from './line-scope-assertions.js'
 import { runAttrsAssertions } from './attrs-assertions.js'
 import { runAnalyzerAssertions } from './analyzer-assertions.js'
 import { fileURLToPath } from 'url'
@@ -395,7 +397,9 @@ if (totalErrors > 0) {
 
 runOptionAssertions({ mdit, cjkBreaks, figureWithPCaption, strongJa, mdRendererInlineText })
 runCommentDeleteAssertions({ mdit, cjkBreaks, mdRendererInlineText })
+runCommentEntityAssertions({ mdit, mdRendererInlineText })
 runSourceLineAssertions({ mdit, mdRendererInlineText })
+runLineScopeAssertions({ mdit, mdRendererInlineText })
 runAnalyzerAssertions({ mdit, mdRendererInlineText })
 runAttrsAssertions({ mdit, cjkBreaks, strongJa, mdRendererInlineText })
 

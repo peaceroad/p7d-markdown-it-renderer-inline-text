@@ -618,7 +618,7 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     )
     assert.strictEqual(
       md.render('<code>★★</code>'),
-      '<p><code><span class="star-comment">★★</span></code></p>\n',
+      '<p><code>★★</code></p>\n',
     )
     assert.strictEqual(
       md.render('★あああ<span>aaaa</span>あああ★'),
@@ -800,8 +800,7 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     }
   }
 
-  // Ruby expansion must not shift the token-meta indexes used by escaped
-  // comment markers that remain in the same joined text token.
+  // Ruby expansion must keep both escaped markers literal after joining.
   {
     for (const html of [false, true]) {
       const md = mdit({ html }).use(mdRendererInlineText, {
@@ -821,7 +820,7 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     }
   }
 
-  // Entity decoding leaves both pairs for the core text converter. The
+  // A later plugin supplies both pairs to the core text converter. The
   // first conversion shifts the escaped opener and a later active pair.
   for (const starCommentDelete of [false, true]) {
     for (const percentCommentDelete of [false, true]) {
@@ -831,18 +830,29 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
       })
       const star = starCommentDelete ? '' : '<span class="star-comment">★注★</span>'
       const percent = percentCommentDelete ? '' : '<span class="percent-comment">%%x%%</span>'
-      const src = '&#9733;注&#9733;'
+      md.core.ruler.after('text_join', 'expand_pairs', (state) => {
+        for (const token of state.tokens[0].children) {
+          if (token.type === 'text') {
+            token.content = token.content.replaceAll('☆', '★').replaceAll('＠', '%').replaceAll('※', '★注★')
+          }
+        }
+      })
+      const src = '☆注☆'
+      assert.strictEqual(md.renderInline('&#9733;公開&#9733;' + src), '★公開★' + star)
+      assert.strictEqual(md.renderInline('&starf;前※後&#9733;'), '★前' + star + '後★')
+      assert.strictEqual(md.renderInline('&#37;%公開%&percnt;＠＠x＠＠'), '%%公開%%' + percent)
       assert.strictEqual(md.renderInline(src + '\\%%公開%%'), star + '%%公開%%')
       assert.strictEqual(md.renderInline('\\★' + src + '\\%%公開\\%%'), '★' + star + '%%公開%%')
-      assert.strictEqual(md.renderInline(src + '\\%%p&#37;&#37;x&#37;&#37;'), star + '%%p' + percent)
+      assert.strictEqual(md.renderInline(src + '\\%%p＠＠x＠＠'), star + '%%p' + percent)
       assert.strictEqual(md.renderInline('\\%%' + src + '\\%%公開%%'), '%%' + star + '%%公開%%')
-      assert.strictEqual(md.renderInline(src + '\\%%%x&#37;&#37;'), star + '%' + percent)
+      assert.strictEqual(md.renderInline(src + '\\%%%x＠＠'), star + '%' + percent)
       // Neither preparse nor fallback deletion can create a marker.
       for (const note of ['★注★', src]) {
         assert.strictEqual(md.renderInline('a%' + note + '%公開%%'), 'a%' + star + '%公開%%')
         assert.strictEqual(md.renderInline('&#37;' + note + '&#37;公開%%'), '%' + star + '%公開%%')
-        assert.strictEqual(md.renderInline('%' + note + '&#37;&#37;x&#37;&#37;'), '%' + star + percent)
       }
+      assert.strictEqual(md.renderInline('%★注★%%x%%'), '%' + star + percent)
+      assert.strictEqual(md.renderInline('%' + src + '＠＠x＠＠'), '%' + star + percent)
       if (starCommentDelete) {
         const tokens = md.parseInline('%★注★&amp;', {})[0].children
         assert.deepStrictEqual(tokens.map(t => [t.type, t.content]), [['text', '%&']])
@@ -951,28 +961,28 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     )
   }
 
-  // Line/paragraph modes replace inline mode consistently for both HTML modes.
+  // Lines and paragraphs own the marked range. Elsewhere, pairs still work.
   {
     const cases = [
       [
         { starComment: true, starCommentLine: true },
         '通常★部分★\n★行★',
-        '<p>通常★部分★\n<span class="star-comment">★行★</span></p>\n',
+        '<p>通常<span class="star-comment">★部分★</span>\n<span class="star-comment">★行★</span></p>\n',
       ],
       [
         { percentComment: true, percentCommentLine: true },
         'normal %%part%%\n%%line%%',
-        '<p>normal %%part%%\n<span class="percent-comment">%%line%%</span></p>\n',
+        '<p>normal <span class="percent-comment">%%part%%</span>\n<span class="percent-comment">%%line%%</span></p>\n',
       ],
       [
         { starComment: true, starCommentParagraph: true },
         '通常★部分★\n\n★段落★',
-        '<p>通常★部分★</p>\n<p><span class="star-comment">★段落★</span></p>\n',
+        '<p>通常<span class="star-comment">★部分★</span></p>\n<p><span class="star-comment">★段落★</span></p>\n',
       ],
       [
         { percentComment: true, percentCommentParagraph: true },
         'normal %%part%%\n\n%%paragraph%%',
-        '<p>normal %%part%%</p>\n<p><span class="percent-comment">%%paragraph%%</span></p>\n',
+        '<p>normal <span class="percent-comment">%%part%%</span></p>\n<p><span class="percent-comment">%%paragraph%%</span></p>\n',
       ],
       [
         { starComment: true, starCommentParagraph: true, starCommentParagraphClass: true },
@@ -1005,7 +1015,8 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
     for (const html of [false, true]) {
       for (const [options, marker, className] of cases) {
         assert.strictEqual(
-          mdit({ html }).use(mdRendererInlineText, options).renderInline(marker + ' ' + tail),
+          mdit({ html }).use(mdRendererInlineText, { ...options, commentLineIncludeNonBody: true })
+            .renderInline(marker + ' ' + tail),
           '<span class="' + className + '">' + marker + ' '
             + '<a href="https://example.com">link</a> and <em>em</em> and <code>code</code></span>',
         )
@@ -1147,6 +1158,7 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
         starCommentParagraph: true,
         percentComment: true,
         percentCommentLine: true,
+        commentLineIncludeNonBody: true,
       }).renderInline('★outer\n%%inner [link](https://example.com)'),
       '<span class="star-comment">★outer\n'
         + '<span class="percent-comment">%%inner <a href="https://example.com">link</a></span></span>',
@@ -1757,6 +1769,7 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
   {
     const mdStarLineOnly = mdit().use(mdRendererInlineText, {
       starComment: true,
+      starCommentInline: false,
       starCommentLine: true,
     })
     assert.strictEqual(
@@ -1766,6 +1779,7 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
 
     const mdStarParagraphOnly = mdit().use(mdRendererInlineText, {
       starComment: true,
+      starCommentInline: false,
       starCommentParagraph: true,
     })
     assert.strictEqual(
@@ -1775,6 +1789,7 @@ export const runOptionAssertions = ({ mdit, cjkBreaks, figureWithPCaption, stron
 
     const mdPercentLineOnly = mdit().use(mdRendererInlineText, {
       percentComment: true,
+      percentCommentInline: false,
       percentCommentLine: true,
     })
     assert.strictEqual(

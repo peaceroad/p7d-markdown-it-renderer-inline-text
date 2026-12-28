@@ -52,8 +52,7 @@ const installLineObserver = (md, star, percent, insideRawHtml, stage) => {
     const { src, pos } = state
     const marker = star && src[pos] === STAR_CHAR ? STAR_CHAR
       : percent && src.startsWith(PERCENT_MARKER, pos) ? PERCENT_MARKER : ''
-    // A character reference can supply either half of a percent pair.
-    if (!marker && src[pos] !== '&' && !(percent && src.startsWith('%&', pos))) return false
+    if (!marker) return false
     const record = stage(tokens)
     if (!record.lines) {
       record.lines = []
@@ -61,29 +60,9 @@ const installLineObserver = (md, star, percent, insideRawHtml, stage) => {
     }
     if (!record.hasHtml || !insideRawHtml(state)) {
       record.lines.push({ boundary, marker, pos })
-      if (!marker) record.checkEntities = true
     }
     return false
   })
-}
-
-// For a complete merge after text_join, remember what the host actually
-// decoded. Do not interpret Markdown entities with a separate parser.
-const textContent = (token) => token && (token.type === 'text' || token.type === 'text_special')
-  ? token.content : ''
-
-const resolveEntityStarts = (entries, children, star, percent) => {
-  let index = 0
-  for (const entry of entries) {
-    if (entry.marker) continue
-    index = children.indexOf(entry.boundary, index)
-    if (index < 0) break
-    const first = textContent(children[index + 1])
-    if (star && first[0] === STAR_CHAR) entry.marker = STAR_CHAR
-    if (percent && first[0] === '%' && (first[1] === '%' || (first.length === 1 && textContent(children[index + 2])[0] === '%'))) {
-      entry.marker = PERCENT_MARKER
-    }
-  }
 }
 
 // An image has a separate inline parse and coordinate space. Keep the
@@ -132,7 +111,6 @@ export const installDeleteTracker = (md, runtime, insideRawHtml) => {
       const record = pending.get(block.children)
       if (record) pending.delete(block.children)
       const lines = record && record.lines
-      if (lines && record.checkEntities) resolveEntityStarts(lines, block.children, star, percent)
       let pairs = record && record.pairs
       if (checkImages && block.content && block.content.includes('![')) {
         pairs = collectImagePairs(pending, block.children, pairs)

@@ -8,6 +8,7 @@ import {
   createRuntimePlan,
   toText,
   countBackslashesBefore,
+  emptyCommentRunEnd,
   findInlineCommentClose,
   scanRuby,
   lineStartsWithStar,
@@ -28,6 +29,9 @@ const DEFAULT_RUNTIME = createRuntimePlan({})
 const CACHED_LINE_SOURCE = Symbol('cachedLineSource')
 const CACHED_LINE_PROFILE = Symbol('cachedLineProfile')
 const EMPTY_INLINE_RANGES = Object.freeze([])
+// Keep alternative lexical ranges only as long as the validated line
+// entry lives. The same line may occur in either kind of paragraph.
+const PARAGRAPH_RANGES = { star: new WeakMap(), percent: new WeakMap() }
 
 const clampInt = (value, min, max, fallback) => {
   if (value == null) return fallback
@@ -153,6 +157,9 @@ const scanMarkersAndFigures = (text, star, percent, auto, manual) => {
       end = manualFigureEnd(text, cursor, width)
       if (end === -1) continue
     } else if (escaped) {
+      // Four consecutive signs have room for an escaped %% and a new
+      // opener. In a run of three the final two can still form a pair.
+      if (code === PERCENT_CHAR_CODE && text.startsWith('%%%%', start)) cursor++
       continue
     } else if (code === STAR_CHAR_CODE || code === PERCENT_CHAR_CODE) {
       const isStar = code === STAR_CHAR_CODE
@@ -162,6 +169,10 @@ const scanMarkersAndFigures = (text, star, percent, auto, manual) => {
       cursor = start + marker.length
       const close = findInlineCommentClose(text, marker, cursor, text.length, lookup)
       if (close === -1) continue
+      if (close === cursor) {
+        cursor = emptyCommentRunEnd(text, marker, close + marker.length, text.length)
+        continue
+      }
       type = isStar ? 'star' : 'percent'
       end = close + marker.length
     } else {
@@ -193,12 +204,14 @@ const scanRubyRanges = (text, protectedRanges) => {
   return ranges
 }
 
-const scanInlineRanges = (text, runtime) => {
+const scanRanges = (text, runtime, lineType, paragraphType) => {
   const src = toText(text)
   const active = runtime || DEFAULT_RUNTIME
   if (!src || !active.anyEnabled) return []
-  const star = active.starInlineEnabled && src.indexOf(STAR_CHAR) !== -1
-  const percent = active.percentInlineEnabled && src.indexOf(PERCENT_MARKER) !== -1
+  const star = active.starInlineEnabled && lineType !== 'star' && paragraphType !== 'star'
+    && src.indexOf(STAR_CHAR) !== -1
+  const percent = active.percentInlineEnabled && lineType !== 'percent' && paragraphType !== 'percent'
+    && src.indexOf(PERCENT_MARKER) !== -1
   const auto = active.figureReferenceAutoEnabled && hasFigureReferenceCandidate(src)
   const manual = active.figureReferenceManualEnabled && src.indexOf('*') !== -1
     && hasFigureReferenceLabelCandidate(src)
@@ -210,6 +223,8 @@ const scanInlineRanges = (text, runtime) => {
     : ranges
 }
 
+const scanInlineRanges = (text, runtime) => scanRanges(text, runtime, null, null)
+
 const getParagraphType = (line, runtime) => {
   if (!runtime) return null
   if (runtime.starParagraphEnabled && lineStartsWithStar(line)) return 'star'
@@ -217,10 +232,12 @@ const getParagraphType = (line, runtime) => {
   return null
 }
 
-const createCachedLineAnalysis = (line, runtime) => {
-  const ranges = scanInlineRanges(line, runtime)
+const freezeRanges = (ranges) => {
   for (let i = 0; i < ranges.length; i++) Object.freeze(ranges[i])
-  const inlineRanges = ranges.length ? Object.freeze(ranges) : EMPTY_INLINE_RANGES
+  return ranges.length ? Object.freeze(ranges) : EMPTY_INLINE_RANGES
+}
+
+const createCachedLineAnalysis = (line, runtime) => {
   let lineModeRange = null
   if (line && (runtime.starLineEnabled || runtime.percentLineEnabled)) {
     const start = trimLineStartIndex(line)
@@ -232,10 +249,23 @@ const createCachedLineAnalysis = (line, runtime) => {
     }
     if (type) lineModeRange = Object.freeze({ type, start, end: line.length, text: line.slice(start) })
   }
+  const inlineRanges = freezeRanges(scanRanges(line, runtime, lineModeRange?.type, null))
   const base = { inlineRanges, lineModeRange, [CACHED_LINE_PROFILE]: runtime.inlineProfileMask }
   // Keep the source brand non-enumerable so a shallow copy cannot inherit it.
   Object.defineProperty(base, CACHED_LINE_SOURCE, { value: line })
   return Object.freeze(base)
+}
+
+const paragraphRanges = (base, type, line, runtime, cacheable) => {
+  const cache = cacheable && PARAGRAPH_RANGES[type]
+  const hit = cache && cache.get(base)
+  if (hit) return hit
+  // Suppressing a pair can expose ruby, figures and other comments
+  // inside it, so filtering the ordinary result would lose ranges.
+  if (!base.inlineRanges.some(range => range.type === type)) return base.inlineRanges
+  const ranges = freezeRanges(scanRanges(line, runtime, base.lineModeRange?.type, type))
+  if (cache) cache.set(base, ranges)
+  return ranges
 }
 
 const normalizeLineWindow = (lineCount, fromLine, toLine) => {
@@ -280,6 +310,9 @@ const analyzeRange = (lines, runtime, from, to, prevState, cacheLimit) => {
 
   const lineCache = getReusableLineCache(prevState, inlineProfileMask)
   const results = new Array(to - from)
+  // In oversized windows, wait for a real cache hit before storing
+  // a second view of a line that may be evicted during this pass.
+  const fits = results.length <= cacheLimit
   const detectParagraphs = runtime.starParagraphEnabled || runtime.percentParagraphEnabled
   let paragraphStart = true
   let paragraphType = null
@@ -327,7 +360,9 @@ const analyzeRange = (lines, runtime, from, to, prevState, cacheLimit) => {
     results[i - from] = {
       index: i,
       text: line,
-      inlineRanges: base.inlineRanges,
+      inlineRanges: paragraphType && base.inlineRanges.length
+        ? paragraphRanges(base, paragraphType, line, runtime, fits || base === cached)
+        : base.inlineRanges,
       lineModeRange: base.lineModeRange,
       paragraphType,
     }

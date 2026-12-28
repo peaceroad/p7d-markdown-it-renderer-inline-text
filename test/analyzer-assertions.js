@@ -37,6 +37,11 @@ export const runAnalyzerAssertions = ({ mdit, mdRendererInlineText }) => {
       scanInlineRanges('\\%%%注%% \\**図1** ***図2*** *図3*', runtime).map((r) => r.text),
       ['%%注%%', '*図3*'],
     )
+    for (const [source, start] of [['\\%%%注%%', 2], ['\\%%%%注%%', 3]]) {
+      assert.deepStrictEqual(scanInlineRanges(source, runtime), [
+        { type: 'percent', start, end: source.length, text: '%%注%%' },
+      ])
+    }
     const tail = '文'.repeat(4096) + '\\★除外 （図1） %%有効%%'
     assert.deepStrictEqual(scanInlineRanges(tail, runtime).map((r) => r.text), ['（図1）', '%%有効%%'])
   }
@@ -122,7 +127,7 @@ export const runAnalyzerAssertions = ({ mdit, mdRendererInlineText }) => {
       figureReferenceManual: true,
     })
     assert.strictEqual(runtime.starInlineEnabled, true)
-    assert.strictEqual(runtime.percentInlineEnabled, false)
+    assert.strictEqual(runtime.percentInlineEnabled, true)
     assert.strictEqual(runtime.rubyEnabled, true)
     assert.strictEqual(runtime.figureReferenceAutoEnabled, true)
     assert.strictEqual(runtime.figureReferenceManualEnabled, true)
@@ -593,7 +598,63 @@ export const runAnalyzerAssertions = ({ mdit, mdRendererInlineText }) => {
       percentCommentParagraph: true,
     })
     const ranges = scanInlineRanges('前★星★後%%注%%', runtime)
-    assert.deepStrictEqual(ranges, [])
+    assert.deepStrictEqual(ranges.map(r => r.text), ['★星★', '%%注%%'])
+    const ratings = '★★ ★★★ ★★★★ %%%% %%%%% 前★A★★B★後%%a%%%%b%%'
+    assert.deepStrictEqual(scanInlineRanges(ratings, runtime).map(r => ratings.slice(r.start, r.end)),
+      ['★A★', '★B★', '%%a%%', '%%b%%'])
+    const source = ['前★注★後%%追%%', '★行★末', '%%行%%末']
+    const both = analyzeLines(source, runtime)
+    assert.deepStrictEqual(both.lines.map(l => l.inlineRanges.map(r => r.text)), [['★注★', '%%追%%'], [], []])
+    assert.deepStrictEqual(both.lines.map(l => l.lineModeRange?.type), [undefined, 'star', 'percent'])
+    const isolated = createRuntimePlan({
+      starComment: true, starCommentLine: true, starCommentInline: false,
+      percentComment: true, percentCommentLine: true,
+    })
+    const next = analyzeLines(source, isolated, both.state)
+    assert.strictEqual(next.stats.cacheHits, 0)
+    assert.deepStrictEqual(next.lines[0].inlineRanges.map(r => r.text), ['%%追%%'])
+  }
+
+  // Paragraph context is not part of a reusable line-cache entry.
+  {
+    const active = createRuntimePlan({ starComment: true, starCommentParagraph: true, ruby: true })
+    const repeated = '前★漢字《かんじ》★後'
+    const lines = ['★注記', repeated, '', repeated]
+    const full = analyzeLines(lines, active)
+    assert.deepStrictEqual(full.lines.map(l => l.inlineRanges.map(r => r.type)), [[], ['ruby'], [], ['star']])
+    const partial = analyzeLineWindow(lines, active, 1, 2, full.state, { expandToParagraphBoundaries: false })
+    assert.deepStrictEqual(partial.lines, full.lines.slice(1, 2))
+    assert.strictEqual(partial.lines[0].inlineRanges, full.lines[1].inlineRanges)
+    assert.ok(Object.isFrozen(partial.lines[0].inlineRanges))
+    assert.strictEqual(partial.stats.cacheHits, 1)
+  }
+
+  // The same cached line has three independent views. A paragraph edit
+  // above the current window can change the view without changing the key.
+  {
+    const runtime = createRuntimePlan({
+      starComment: true, starCommentParagraph: true,
+      percentComment: true, percentCommentParagraph: true, ruby: true,
+    })
+    const text = '前★漢字《かんじ》★中%%注%%後'
+    const lines = ['★段落', text, '', '%%段落', text, '', text]
+    const first = analyzeLines(lines, runtime)
+    const views = [1, 4, 6].map(i => first.lines[i].inlineRanges)
+    assert.deepStrictEqual(views.map(ranges => ranges.map(r => r.type)),
+      [['ruby', 'percent'], ['star'], ['star', 'percent']])
+    const prev = first.state
+    for (const [i, heading] of [[1, '%%変更'], [2, '通常'], [0, '★変更']]) {
+      const partial = analyzeLineWindow([heading, text], runtime, 1, 2, prev, { expandToParagraphBoundaries: false })
+      assert.strictEqual(partial.stats.cacheHits, 1)
+      assert.strictEqual(partial.lines[0].inlineRanges, views[i])
+      assert.ok(views[i].every(Object.isFrozen))
+    }
+    const bounded = analyzeLineWindow(lines, runtime, 0, lines.length, null, { cacheLimit: 2 })
+    assert.deepStrictEqual(bounded.lines, first.lines)
+    assert.strictEqual(bounded.state.lineCache.size, 2)
+    const moved = analyzeLineWindow(['%%段落', text], runtime, 1, 2, bounded.state,
+      { expandToParagraphBoundaries: false, cacheLimit: 2 })
+    assert.deepStrictEqual(moved.lines[0].inlineRanges, views[1])
   }
 
   {

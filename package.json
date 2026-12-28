@@ -1,6 +1,6 @@
 {
   "name": "@peaceroad/markdown-it-renderer-inline-text",
-  "version": "0.12.1",
+  "version": "0.13.0",
   "description": "A markdown-it plugin and analyzer for inline ruby, figure references, and star/percent comment rendering.",
   "main": "index.js",
   "type": "module",
@@ -11,6 +11,7 @@
   "files": [
     "index.js",
     "src",
+    "docs/comments.ja.md",
     "LICENSE",
     "README.md"
   ],

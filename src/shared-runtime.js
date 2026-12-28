@@ -343,8 +343,17 @@ export const createBackslashLookup = (text) => {
   return (idx) => run[idx]
 }
 
+// At an opener, a run long enough to form an empty pair is literal.
+// Skip the whole run so its last marker cannot capture the prose that
+// follows. A closer is consumed first, so adjacent nonempty pairs work.
+export const emptyCommentRunEnd = (src, marker, end, max) => {
+  while (end < max && src[end] === marker[0]) end++
+  return end
+}
+
 export const findInlineCommentClose = (src, marker, from, max, lookup) => {
   const limit = max - marker.length
+  if (from > limit) return -1
   let pos = src.indexOf(marker, from)
   while (pos !== -1 && pos <= limit) {
     if (!lookup || !(lookup(pos) & 1)) return pos
@@ -391,12 +400,15 @@ export const normalizeOptions = (option = {}) => {
   const opt = {
     ruby: false,
     starComment: false,
+    starCommentInline: true,
     starCommentDelete: false,
     starCommentParagraph: false,
     starCommentLine: false,
     starCommentParagraphClass: false,
+    commentLineIncludeNonBody: false,
     commentDeleteDiagnostics: false,
     percentComment: false,
+    percentCommentInline: true,
     percentCommentDelete: false,
     percentCommentParagraph: false,
     percentCommentLine: false,
@@ -413,8 +425,16 @@ export const normalizeOptions = (option = {}) => {
   opt.starComment = !!opt.starComment
   opt.percentComment = !!opt.percentComment
   opt.ruby = !!opt.ruby
+  for (const key of ['starCommentInline', 'percentCommentInline']) {
+    if (opt[key] === undefined) opt[key] = true
+    if (typeof opt[key] !== 'boolean') throw new TypeError(key + ' must be a boolean')
+  }
   opt.starCommentDelete = !!(opt.starComment && opt.starCommentDelete)
   opt.percentCommentDelete = !!(opt.percentComment && opt.percentCommentDelete)
+  if (opt.commentLineIncludeNonBody === undefined) opt.commentLineIncludeNonBody = false
+  if (typeof opt.commentLineIncludeNonBody !== 'boolean') {
+    throw new TypeError('commentLineIncludeNonBody must be a boolean')
+  }
   if (opt.commentDeleteDiagnostics === undefined) opt.commentDeleteDiagnostics = false
   if (typeof opt.commentDeleteDiagnostics !== 'boolean' && opt.commentDeleteDiagnostics !== 'strict') {
     throw new TypeError('commentDeleteDiagnostics must be false, true or "strict"')
@@ -440,20 +460,20 @@ export const normalizeOptions = (option = {}) => {
 export const createRuntimePlan = (option = {}) => {
   const opt = normalizeOptions(option)
   const rubyEnabled = !!opt.ruby
-  const starEnabled = !!opt.starComment
-  const percentEnabled = !!opt.percentComment
-  const starDeleteEnabled = !!opt.starCommentDelete
+  const starInlineEnabled = opt.starComment && opt.starCommentInline
   const starParagraphEnabled = !!opt.starCommentParagraph
   const starLineEnabled = !!opt.starCommentLine
-  const starInlineEnabled = !!(starEnabled && !starParagraphEnabled && !starLineEnabled)
+  const starEnabled = starInlineEnabled || starParagraphEnabled || starLineEnabled
+  const starDeleteEnabled = starEnabled && opt.starCommentDelete
   const starParagraphClass = starParagraphEnabled && !starDeleteEnabled
     ? (opt.starCommentParagraphClass || '')
     : ''
   const starParagraphClassEnabled = !!starParagraphClass
-  const percentDeleteEnabled = !!opt.percentCommentDelete
+  const percentInlineEnabled = opt.percentComment && opt.percentCommentInline
   const percentParagraphEnabled = !!opt.percentCommentParagraph
   const percentLineEnabled = !!opt.percentCommentLine
-  const percentInlineEnabled = !!(percentEnabled && !percentParagraphEnabled && !percentLineEnabled)
+  const percentEnabled = percentInlineEnabled || percentParagraphEnabled || percentLineEnabled
+  const percentDeleteEnabled = percentEnabled && opt.percentCommentDelete
   const percentParagraphClass = percentParagraphEnabled && !percentDeleteEnabled
     ? (opt.percentCommentParagraphClass || '')
     : ''
@@ -465,18 +485,21 @@ export const createRuntimePlan = (option = {}) => {
   const figureReferenceClass = opt.figureReferenceClass
   const anyEnabled = rubyEnabled || starEnabled || percentEnabled
     || figureReferenceAutoEnabled || figureReferenceManualEnabled
-  // Deletion, diagnostics and paragraph classes do not affect analyzer ranges.
+  // Block ownership, deletion, diagnostics and classes do not affect lexical ranges.
   const inlineProfileMask = (rubyEnabled ? 1 : 0)
     | (starEnabled ? 2 : 0)
+    | (starInlineEnabled ? 4 : 0)
     | (starParagraphEnabled ? 8 : 0)
     | (starLineEnabled ? 16 : 0)
     | (percentEnabled ? 32 : 0)
+    | (percentInlineEnabled ? 64 : 0)
     | (percentParagraphEnabled ? 128 : 0)
     | (percentLineEnabled ? 256 : 0)
     | (figureReferenceAutoEnabled ? 2048 : 0)
     | (figureReferenceManualEnabled ? 4096 : 0)
   return Object.freeze({
     rubyEnabled,
+    commentLineIncludeNonBody: opt.commentLineIncludeNonBody,
     commentDeleteDiagnostics: opt.commentDeleteDiagnostics,
     starEnabled,
     starDeleteEnabled,

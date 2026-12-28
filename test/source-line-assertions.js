@@ -9,6 +9,7 @@ export const runSourceLineAssertions = ({ mdit, mdRendererInlineText }) => {
 
   for (const html of [false, true]) {
     const md = mdit({ html }).use(mdRendererInlineText, lines)
+    const all = mdit({ html }).use(mdRendererInlineText, { ...lines, commentLineIncludeNonBody: true })
     for (const [marker, other, key] of [['★', '%%', 'percent'], ['%%', '★', 'star']]) {
       const note = marker + '編集メモ'
       const inside = '\n' + note + '\n'
@@ -26,16 +27,18 @@ export const runSourceLineAssertions = ({ mdit, mdRendererInlineText }) => {
       assert.equal(md.render('前文\r\n\t' + note + '\r\n本文'), '<p>前文\n本文</p>\n')
       assert.equal(md.render('前文\n　' + note + '\n\\' + note), '<p>前文\n　' + note + '\n' + note + '</p>\n')
       assert.equal(md.render('> ' + note + '\n> 本文'), '<blockquote>\n<p>本文</p>\n</blockquote>\n')
-      assert.equal(md.render('- ' + note + '\n- 本文'), '<ul>\n<li></li>\n<li>本文</li>\n</ul>\n')
-      assert.equal(md.render('# ' + note), '<h1></h1>\n')
-      assert.equal(md.renderInline(note + inside + '本文' + inside + note), '本文')
-      assert.equal(md.renderInline(note), '')
+      assert.equal(all.render('- ' + note + '\n- 本文'), '<ul>\n<li></li>\n<li>本文</li>\n</ul>\n')
+      assert.equal(all.render('# ' + note), '<h1></h1>\n')
+      assert.equal(all.renderInline(note + inside + '本文' + inside + note), '本文')
+      assert.equal(all.renderInline(note), '')
 
       // A marker exposed by another deletion has no new source position.
       const mixed = { ...lines, [key + 'CommentLine']: false }
       const pairs = mdit({ html }).use(mdRendererInlineText, mixed)
       const prefix = other + '削除' + other
       const encoded = marker === '★' ? '&#9733;' : '%&#37;'
+      assert.equal(pairs.render(prefix + '&#32;' + marker + '本文'), '<p> ' + marker + '本文</p>\n')
+      assert.equal(pairs.render(prefix + '&Tab;' + marker + '本文'), '<p>\t' + marker + '本文</p>\n')
       for (const start of [marker, encoded]) {
         assert.equal(pairs.render(prefix + start + '本文'), '<p>' + marker + '本文</p>\n')
         assert.equal(pairs.render(prefix + ' ' + prefix + start + '本文'), '<p> ' + marker + '本文</p>\n')

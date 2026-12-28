@@ -207,19 +207,29 @@ class name.
 
 ## ★ / %% Comment Syntax
 
-Both syntaxes are pair-based markers:
+[日本語の仕様と移行例](docs/comments.ja.md)
+
+Enable each marker separately with `starComment` or `percentComment`.
+Inline pairs work by default even when line or paragraph mode is enabled.
+A marked line or paragraph takes priority over pairs of the same kind inside it.
 
 - Star: `★...★` -> `<span class="star-comment">...</span>`
 - Percent: `%%...%%` -> `<span class="percent-comment">...</span>` (or custom class)
 
-Behavior summary (without examples):
-
-- Pair matching is per marker type, so `★...★` and `%%...%%` are handled independently.
+- Each marker has its own options. The first complete inline pair treats other markers inside it as literal text.
 - Escaped markers (odd backslash parity) stay as plain text.
 - In a backslash run before a marker, each pair produces one literal backslash; an unpaired final backslash escapes the marker. This is consistent for `html: false` and `html: true`.
 - In default span mode, matched ranges are wrapped and preserved in output.
 - In delete mode, only the enabled marker type is removed from output.
 - In inline mode, marker ranges are fixed by preparse before markdown inline formatting.
+- Empty pairs are literal. At an opening position, a run of two or more
+  stars or four or more percent signs is preserved as a whole. Adjacent
+  nonempty pairs such as `★one★★two★` still work. A space counts as content.
+- With line mode enabled for a marker, inline pairs of that kind must
+  close on the same line. See [line comment scope](#line-comment-scope)
+  for ratings at the beginning of a line. Otherwise a pair can span a
+  newline in the same paragraph. Separate stars in `評価★3.5、★4.5`
+  form a pair. Escape both stars or turn off `starCommentInline` to keep them.
 
 ### Escape Markers
 
@@ -230,6 +240,27 @@ Output:<p>料理名は★限定★ではありません。</p>
 Input:今日の注記は\%%内輪%%ではありません。
 Output:<p>今日の注記は%%内輪%%ではありません。</p>
 ```
+
+Escape both ends when showing an example such as `\★note\★` or `\%%note\%%`.
+An escaped percent sign cannot complete the preceding opener. With inline
+deletion, `%\%keep%%` displays `%%keep%%`. In `\%%%note%%` and `\%%%%note%%`,
+the final two signs before `note` can still open a pair, leaving `%` and
+`%%` respectively.
+
+### Character references
+
+A star or percent sign decoded from a character reference is always text.
+It cannot open or close an inline comment, start a line or paragraph comment,
+or trigger a paragraph class. Both signs in a `%%` marker must be literal.
+This applies with either value of `html` in both decoration and deletion modes.
+
+- `前&#9733;★削除★公開★末` becomes `前★公開★末` with star pair deletion.
+- `%&#37;公開&percnt;%` displays `%%公開%%`.
+- `前★A&starf;B★後` has two literal delimiters. Deletion leaves `前後`.
+
+**Before publishing**, check manuscripts that used references such as `&#x2605;` or
+`&#37;&#37;` to hide notes. Those notes may now appear in the output.
+Strict mode does not report them. Use literal markers for comments you want removed.
 
 ### Span Element (Default)
 
@@ -260,6 +291,12 @@ Input: **春★御膳**定★食を案内します。
 Output: <p>**春<span class="star-comment">★御膳**定★</span>食を案内します。</p>
 ```
 
+### Links and image descriptions
+
+In `[前★注★後](x)` the decoration stays inside the link. Image descriptions
+use plain text. For `![前★注★後\★](x)`, decoration gives `alt="前★注★後★"`
+and deletion gives `alt="前後★"`. The image renderer escapes the attribute once.
+
 ### Delete option
 
 In inline mode, `starCommentDelete: true` removes `★...★` ranges and
@@ -273,8 +310,8 @@ paragraph is the only content of a list item, the structural empty `<li></li>`
 remains. If source inline HTML opens in that paragraph and closes outside it,
 paragraph deletion fails closed instead of orphaning the external close tag.
 Paragraph deletion and paragraph classes apply only to actual paragraphs.
-Headings and `renderInline(...)` keep their content, including normal escape,
-ruby, and figure-reference processing.
+Headings and `renderInline(...)` still process inline pairs, escapes, ruby
+and figure references.
 
 Non-delete line and paragraph modes wrap the complete parsed inline range, so
 nested links, emphasis, and code spans remain inside balanced comment markup.
@@ -298,12 +335,48 @@ console.log(md.render('カレーのメインは★あさり★マトンです。
 // <p>カレーのメインはマトンです。</p>
 ```
 
+### Line comment scope
+
+Enable `starComment` with `starCommentLine`, or `percentComment` with
+`percentCommentLine`, to mark whole body lines. The same scope applies to decoration
+and deletion. A line needs no closing marker. A closing marker does not
+protect later text on that line.
+
+| Markdown | Result with both line deletions enabled |
+| --- | --- |
+| `★メモ★` followed by a newline and `本文` | Keeps `本文` |
+| `### ★お知らせ` | Keeps the heading and its text |
+| `★★` or `★★★` in a table cell | Keeps every star, including in multiline cells |
+| `- ★★★` or `- > ★★★` | Keeps the rating on the item marker line |
+| `- ★注★公開` | Keeps the item with `公開` after inline deletion |
+| `★メモ` followed by a newline and `前★注★後` | Keeps `前後` |
+| `- 親` followed by `  %%メモ` and `  本文` on separate lines | Keeps `親` and `本文` in the item |
+| `> ★メモ` followed by a newline and `> 本文` | Keeps the quoted paragraph with `本文` |
+| `[^n]: ★重要` with footnote-here | Keeps `★重要` in the note |
+
+The first line of an item or note is protected when it shares a line with
+the list marker or note definition. Later body lines, including the first
+paragraph after an empty marker, can contain comments. A standalone
+paragraph starting with `★★★` still counts as a comment. Use `\★★★` to
+display that rating in line mode.
+
+**Migrating from 0.12.x to 0.13.0.** Review output in both directions before publishing.
+Inline deletion may now remove pairs that used to be visible. For markers
+previously limited to line or paragraph mode, set `starCommentInline: false`
+or `percentCommentInline: false` to keep those pairs literal. Empty inline
+pairs now remain visible. Earlier line mode also processed headings,
+table cells, item and note openers, and `md.renderInline()` fragments.
+To extend the scope to those locations, set `commentLineIncludeNonBody: true`.
+Otherwise review them for previously hidden notes.
+When switching from paragraph deletion to line deletion, mark every
+private line. Strict diagnostics cannot flag text outside the selected scope.
+
 ### Deleting comment lines
 
-Starting with 0.12.0, line deletion runs after block parsing and before inline
-parsing. For each enabled marker, a literal `★` or `%%` at the start of an
-inline source line removes that whole line. Leading ASCII spaces and tabs are
-allowed. An escaped marker or a marker after other text stays in the source.
+Line deletion runs after block parsing and before inline parsing.
+For each enabled marker, a literal `★` or `%%` at the start of an
+[eligible line](#line-comment-scope) removes that whole line. Leading ASCII spaces and tabs are
+allowed. A marker after other text can still start an inline pair.
 
 ```js
 const md = MarkdownIt().use(rendererInlineText, {
@@ -325,8 +398,7 @@ md.render('前文  \n%%編集メモ\n本文')   // '<p>前文<br>\n本文</p>\n'
   `<p>本文&lt;/b&gt;</p>` with `html: false`. Strict mode considers this
   a successful deletion. It does not validate the resulting HTML.
 - Block structure is preserved. Fenced and indented code, HTML blocks and
-  math blocks recognized by the block parser keep their contents. Within
-  lists and blockquotes the marker can follow the container prefix.
+  math blocks recognized by the block parser keep their contents in either scope.
   Removing a line never triggers a second block parse. For example, put a
   blank line between a comment and a following `$$` block if the math
   plugin requires a paragraph break to recognize display math.
@@ -345,17 +417,17 @@ failure. The default `false` leaves the output and the caller's `env` unchanged.
 import MarkdownIt from 'markdown-it'
 import rendererInlineText, { CommentDeleteError } from '@peaceroad/markdown-it-renderer-inline-text'
 
-const options = { starComment: true, starCommentLine: true, starCommentDelete: true }
-// This marker only becomes a star during inline parsing.
-const source = '&#9733;`前\n後`注記\n本文'
-const preview = MarkdownIt().use(rendererInlineText, { ...options, commentDeleteDiagnostics: true })
+const options = { starComment: true, starCommentDelete: true }
+// The opening <b> is inside the comment and its closing tag is outside.
+const source = '前★<b>非公開★本文</b>'
+const preview = MarkdownIt({ html: true }).use(rendererInlineText, { ...options, commentDeleteDiagnostics: true })
 const env = {}
 preview.render(source, env) // The comment remains in this preview.
 console.log(env.rendererInlineTextDiagnostics)
-// [{ type: 'comment-delete-skipped', marker: 'star', mode: 'line',
-//    reason: 'unreliable-line-boundary', map: [0, 3] }]
+// [{ type: 'comment-delete-skipped', marker: 'star', mode: 'inline',
+//    reason: 'unsafe-inline-html', map: [0, 1] }]
 
-const build = MarkdownIt().use(rendererInlineText, { ...options, commentDeleteDiagnostics: 'strict' })
+const build = MarkdownIt({ html: true }).use(rendererInlineText, { ...options, commentDeleteDiagnostics: 'strict' })
 try {
   build.render(source)
 } catch (error) {
@@ -383,12 +455,11 @@ contain no source text, HTML, URLs or tokens. The plugin itself does no logging.
 - `line` / `opaque-multiline-token` means a marked line contains a token with embedded newlines that cannot be split safely.
 - `paragraph` / `unbalanced-paragraph` means removing the marked paragraph would break the surrounding Markdown or HTML structure.
 
-Markers decoded from character references or supplied by inline plugins
-are handled after inline parsing. For these markers, deletion requires
-reliable line boundaries in the final tokens. If a plugin merges lines,
-the original line starts can still identify a skipped deletion. Literal
-comment lines have already been removed at this point. Pairs removed
-with a whole line or paragraph need no report.
+A plugin can supply a marker after the source line filter has run.
+Deleting such a line requires reliable boundaries in the final tokens.
+If a plugin merges lines, the original line starts can still identify a
+skipped deletion. Literal comment lines have already been removed at this
+point. Pairs removed with a whole line or paragraph need no report.
 
 Strict mode checks deletion attempts recognized by the renderer. It cannot
 guarantee that a document contains no private text. Unmatched inline markers,
@@ -456,11 +527,20 @@ Output: <p class="star-comment">★本日は売り切れ次第終了です。</p
 - `figureReferenceClass` (default: `"f-ref"`)
   CSS class for automatic and manual references.
 
+- `commentLineIncludeNonBody` (default: `false`)
+  Set to `true` to extend [line comments](#line-comment-scope) to all inline
+  blocks, including headings, table cells and standalone inline fragments.
+  This boolean only affects markers in line mode.
+
 - `commentDeleteDiagnostics` (default: `false`)
   Use `true` to [collect skipped deletions](#diagnosing-skipped-deletions) in `env.rendererInlineTextDiagnostics` or `'strict'` to collect them and throw before rendering. An unsupported value raises a `TypeError` at installation.
 
 - `starComment` (default: `false`)
-  Enable `★...★` comments.
+  Enable star comments.
+
+- `starCommentInline` (default: `true`)
+  Recognize nonempty `★...★` pairs when `starComment` is enabled. Set to
+  `false` for line-only or paragraph-only star comments.
 
 - `starCommentDelete` (default: `false`)
   Delete star-comment spans instead of rendering them.
@@ -469,13 +549,17 @@ Output: <p class="star-comment">★本日は売り切れ次第終了です。</p
   Paragraph mode for stars (paragraph starts with `★`).
 
 - `starCommentLine` (default: `false`)
-  Line mode for stars (editor line starts with `★`). See [deleting comment lines](#deleting-comment-lines).
+  Mark eligible body lines starting with `★`. See [deleting comment lines](#deleting-comment-lines).
 
 - `starCommentParagraphClass` (default: `false`)
   In star paragraph mode, add class to `<p>` and skip inner span wrapping. `true` uses `"star-comment"`, and a string uses that class name.
 
 - `percentComment` (default: `false`)
-  Enable `%%...%%` comments.
+  Enable percent comments.
+
+- `percentCommentInline` (default: `true`)
+  Recognize nonempty `%%...%%` pairs when `percentComment` is enabled. Set to
+  `false` for line-only or paragraph-only percent comments.
 
 - `percentCommentDelete` (default: `false`)
   Delete percent-comment spans instead of rendering them.
@@ -484,7 +568,7 @@ Output: <p class="star-comment">★本日は売り切れ次第終了です。</p
   Paragraph mode for percents (paragraph starts with `%%`).
 
 - `percentCommentLine` (default: `false`)
-  Line mode for percents (editor line starts with `%%`). See [deleting comment lines](#deleting-comment-lines).
+  Mark eligible body lines starting with `%%`. See [deleting comment lines](#deleting-comment-lines).
 
 - `percentCommentParagraphClass` (default: `false`)
   In percent paragraph mode, add class to `<p>` and skip inner span wrapping. `true` uses `percentClass`, and a string uses that class name.
@@ -497,7 +581,7 @@ Notes:
 - If `starCommentLine` is `true`, `starCommentParagraph` is disabled.
 - If `percentCommentLine` is `true`, `percentCommentParagraph` is disabled.
 - In paragraph mode, delete takes precedence over `starCommentParagraphClass` / `percentCommentParagraphClass`; a paragraph that cannot be deleted safely is left unchanged rather than falling back to a class.
-- Line and paragraph modes replace inline pair conversion for the same marker. A matching line or paragraph is wrapped only once, while marker pairs outside that mode's target remain literal.
+- Line and paragraph modes take priority over inline pairs of the same kind within their own ranges. Pairs elsewhere follow the corresponding inline option.
 - Star and percent line modes can be enabled together; mixed ★/%% lines are classified independently, including delete mode.
 - `percentClass` is escaped via `md.utils.escapeHtml`.
 - `figureReferenceTag` is validated at setup time; token attribute rendering escapes `figureReferenceClass`.
@@ -544,9 +628,13 @@ Guaranteed parity scope:
 
 - marker escape parity (`★`, `%%`)
 - inline marker pairing in inline mode (`starInlineEnabled` / `percentInlineEnabled`)
-- line-start checks (`starCommentLine` / `percentCommentLine`)
+- line-start checks on the supplied text (`starCommentLine` / `percentCommentLine`)
 - ruby shorthand range detection outside inline marker-wrapped ranges
 - automatic/manual figure-reference range detection outside inline marker-wrapped ranges
+
+`scanInlineRanges` scans the supplied text without block context.
+`analyzeLines` and `analyzeLineWindow` omit same-kind inline pairs within
+marked lines and paragraphs.
 
 With `figureReferenceAuto`, matching ranges use `type: "figure-reference"` and
 cover the full parenthesized source range. With `figureReferenceManual`, they
@@ -555,6 +643,9 @@ and identifier in either mode.
 
 Out of scope for strict parity:
 
+- `commentLineIncludeNonBody` and block ownership. The analyzer reports
+  lexical candidates. Only the renderer knows which lines belong to a
+  heading, table cell, list item, note or quoted paragraph.
 - full markdown-it token behavior (lists, links, emphasis nesting, fenced blocks)
 - HTML block/inline token boundary decisions made by markdown-it and other plugins
 - analyzer parity for source entities that markdown-it decodes before a manual
@@ -625,7 +716,7 @@ To use the fork, change the `attrs` import to `@peaceroad/markdown-it-attrs`. Th
 - In `漢字《かんじ》  {.note}`, the paragraph gets `note` and one space remains after the ruby.
 - In `**図1**{.ref #fig}`, manual figure conversion keeps the ID and adds the figure class alongside `ref`.
 - For a final attribute line after a soft break, line mode accounts for the break consumed by attrs. A hard break stays visible. For example, `★注\n本文\n{.note}` in star line deletion mode leaves `<p class="note">本文</p>`.
-- With strong-ja and CJK, use `coreRulesBeforePostprocess: []` to let attrs see the original line breaks. A decoded marker after an untraceable break may still trigger a skipped-deletion diagnostic.
+- With strong-ja and CJK, use `coreRulesBeforePostprocess: []` to let attrs see the original line breaks.
 
 **Differences between upstream `markdown-it-attrs` 5.0.1 and the fork `@peaceroad/markdown-it-attrs` 5.0.1-p7d.2**
 
@@ -634,7 +725,7 @@ To use the fork, change the `attrs` import to `@peaceroad/markdown-it-attrs`. Th
 
 ### markdown-it Compatibility
 
-- Tested with `markdown-it` 14.3.0, 15.0.0, 15.1.1, and 15.2.1.
+- Tested with `markdown-it` 14.3.0, 15.0.0, 15.1.1, 15.2.1, and 15.2.2.
 - The renderer filters literal comment lines before inline parsing. Inline preparse handles paired comments and automatic figure references. The final core pass handles ruby, line decoration, late markers, paragraph comments, and manual figure references. It may rewrite `text` tokens to `html_inline`.
 - If another plugin expects raw `text` only, run that plugin earlier or support `html_inline`.
 - With `@peaceroad/markdown-it-cjk-breaks-mod` in either plugin order, `starCommentLine` and `percentCommentLine` follow the original editor lines even when the rendered text joins them. For example, deleting the first line of `★備考\n本文です。` leaves `<p>本文です。</p>`. Decoration wraps only `★備考` and preserves CJK spacing.
@@ -643,7 +734,7 @@ To use the fork, change the `attrs` import to `@peaceroad/markdown-it-attrs`. Th
 - With CJK breaks 0.2.2, a decorated inline pair counts as one visible element for punctuation spacing. With `either: true` and `spaceAfterPunctuation: 'half'`, `注意！\n★注★` gets a space before the span. In `注意！★注★\n次`, the span separates the punctuation from the break, so no space is added. The same applies to `%%` pairs.
 - CJK spacing applies to the surviving lines. For example, `前文！\n★備考\n本文` becomes `前文！ 本文` with `either: true` and `spaceAfterPunctuation: 'half'`. Line decoration and late deletions track soft breaks that become empty text or whitespace. If a plugin merges lines or replaces a break with unrecognized text, these operations can be skipped.
 - A character reference such as `&#10;` can produce a newline in the output. It does not start a new comment line in the Markdown source. For example, `前文&#10;★公開` keeps `★公開` in line mode.
-- Line mode ignores formatting newlines in `math_inline` output. With `@peaceroad/markdown-it-math-tex-to-mathml` 0.3.4, literal line deletion works with single-line and multiline formulas in formatted MathML, compact MathML and SVG. A formula that hides a source newline can still prevent decoration or deletion of a decoded marker.
+- Line mode ignores formatting newlines in `math_inline` output. With `@peaceroad/markdown-it-math-tex-to-mathml` 0.3.4, literal line deletion works with single-line and multiline formulas in formatted MathML, compact MathML and SVG. A formula that hides a source newline can still prevent decoration or deletion of a line marked by another plugin.
 - Install this plugin once per `markdown-it` instance. Use a fresh instance for a different option set.
 
 ## Install

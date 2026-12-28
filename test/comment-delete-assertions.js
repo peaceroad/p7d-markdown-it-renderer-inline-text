@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { lateCommentMarkers } from './late-comment-markers.js'
 import { CommentDeleteError } from '../index.js'
 import { DELETE_EVIDENCE } from '../src/comment-delete-diagnostics.js'
 import { normalizeOptions, createRuntimePlan } from '../src/analyzer.js'
@@ -32,11 +33,21 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
   const lines = { ...star, ...percent, starCommentLine: true, percentCommentLine: true }
   const create = (options, commentDeleteDiagnostics = true, html = true) =>
     mdit({ html }).use(mdRendererInlineText, { ...options, commentDeleteDiagnostics })
-  // Only the host parser can recognize an encoded marker. Keep testing
-  // the guarded late path and its public error contract with this input.
-  const code = '&#9733;`非公開\n情報`注記\n本文'
+  const createLate = (...args) => create(...args).use(lateCommentMarkers)
+  const code = '@★`非公開\n情報`注記\n本文'
   const codeHtml = '<p>★<code>非公開 情報</code>注記\n本文</p>\n'
   const codeIssue = issue('star', 'line', 'unreliable-line-boundary', [0, 3])
+
+  // A rejected late line must stay intact even if it contains a pair.
+  for (const [marker, name] of [['★', 'star'], ['%%', 'percent']]) {
+    const src = '@' + marker + '公開' + marker + '末\n`a\nb`'
+    const expected = mdit({ html: true }).render(src.slice(1))
+    const env = {}
+    assert.equal(createLate(lines, false).render(src, env), expected)
+    assert.equal(createLate(lines).render(src, env), expected)
+    assert.deepEqual(env.rendererInlineTextDiagnostics, [issue(name, 'line', 'unreliable-line-boundary', [0, 3])])
+    assert.throws(() => createLate(lines, 'strict').render(src), CommentDeleteError)
+  }
 
   // A decoded newline never introduces a physical comment line.
   for (const marker of ['★', '%%']) {
@@ -50,7 +61,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
     assert.equal(strict.render(src), '<p>本文`\n末尾\n</p>\n')
     assert.equal(strict.render(marker + '非公開\n前&#xA;' + marker + '公開'), '<p>前\n' + marker + '公開</p>\n')
     const entity = name === 'star' ? '&#9733;' : '&#37;&#37;'
-    assert.equal(strict.render(marker + '非公開\n一\n\n' + entity + '非公開\n二'), '<p>一</p>\n<p>二</p>\n')
+    assert.equal(strict.render(marker + '非公開\n一\n\n' + entity + '公開\n二'), '<p>一</p>\n<p>' + marker + '公開\n二</p>\n')
   }
 
   for (const cjk of [false, true]) {
@@ -62,14 +73,17 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
       return md
     }
     const preview = createMath(lines, true)
-    const strict = createMath(lines, 'strict')
-    const decorate = createMath({ ...lines, starCommentDelete: false, percentCommentDelete: false }, false)
+    const strict = createMath(lines, 'strict').use(lateCommentMarkers)
+    const fragments = createMath({ ...lines, commentLineIncludeNonBody: true }, 'strict')
+    const decorate = createMath({
+      ...lines, commentLineIncludeNonBody: true, starCommentDelete: false, percentCommentDelete: false,
+    }, false)
     for (const [marker, name] of [['★', 'star'], ['%%', 'percent']]) {
       const env = {}
       const note = marker + '非公開'
       assert.equal(strict.render(note + '\n本文 $x$', env), '<p>本文 ' + mathML + '</p>\n')
-      assert.equal(strict.renderInline('本文 $x$\n' + note, env), '本文 ' + mathML)
-      assert.equal(strict.renderInline(note + '$x$\n本文', env), '本文')
+      assert.equal(fragments.renderInline('本文 $x$\n' + note, env), '本文 ' + mathML)
+      assert.equal(fragments.renderInline(note + '$x$\n本文', env), '本文')
       assert.deepEqual(env.rendererInlineTextDiagnostics, [])
       assert.equal(decorate.renderInline(note + '$x$\n本文'),
         '<span class="' + name + '-comment">' + note + mathML + '</span>' + (cjk ? '' : '\n') + '本文')
@@ -80,8 +94,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
         assert.equal(preview.render(src, env), '<p>本文 ' + mathML + '</p>\n')
         assert.deepEqual(env.rendererInlineTextDiagnostics, [])
         assert.equal(strict.render(src), '<p>本文 ' + mathML + '</p>\n')
-        const encoded = name === 'star' ? '&#9733;' : '&#37;&#37;'
-        assert.throws(() => strict.render(encoded + '非公開\n本文 ' + formula), CommentDeleteError)
+        assert.throws(() => strict.render('@' + src), CommentDeleteError)
       }
       assert.equal(strict.render(note + ' $x+\ny$\n本文'), '<p>y$' + (cjk ? '' : '\n') + '本文</p>\n')
       assert.equal(strict.render('本文 $x+\n' + note + '\ny$'), '<p>本文 ' + mathML + '</p>\n')
@@ -99,13 +112,13 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
   assert.equal(createRuntimePlan(strictOptions).inlineProfileMask, createRuntimePlan(lines).inlineProfileMask)
   for (const options of [lines, { ...lines, commentDeleteDiagnostics: false }]) {
     const env = { rendererInlineTextDiagnostics: 'untouched' }
-    const md = mdit().use(mdRendererInlineText, options)
+    const md = mdit().use(mdRendererInlineText, options).use(lateCommentMarkers)
     assert.equal(md.render(code, env), codeHtml)
     assert.deepEqual(env, { rendererInlineTextDiagnostics: 'untouched' })
   }
 
   for (const html of [true, false]) {
-    const md = create(lines, true, html)
+    const md = createLate(lines, true, html)
     const env = { unrelated: 123 }
     assert.equal(md.render(code, env), codeHtml)
     assert.deepEqual(env, { unrelated: 123, rendererInlineTextDiagnostics: [codeIssue] })
@@ -115,7 +128,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
     assert.deepEqual(first, [codeIssue])
     assert.equal(md.render('★削除\n本文  \n%%削除', env), '<p>本文</p>\n')
     assert.deepEqual(env.rendererInlineTextDiagnostics, [])
-    const blocks = md.parse('前文\n★削除\n\n' + code + '\n&#37;&#37;追記', env)
+    const blocks = md.parse('前文\n★削除\n\n' + code + '\n@%%追記', env)
     for (const block of blocks) {
       if (block.type === 'inline') assert.equal(block[DELETE_EVIDENCE], undefined)
     }
@@ -138,9 +151,9 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
   }
 
   // Opaque tokens prevent editing only their own logical line.
-  const tag = '&#37;&#37;<span\nclass="note">非公開</span>'
+  const tag = '@%%<span\nclass="note">非公開</span>'
   const env = {}
-  assert.equal(create(lines).render(tag + '\n本文\n★削除', env),
+  assert.equal(createLate(lines).render(tag + '\n本文\n★削除', env),
     '<p>%%<span\nclass="note">非公開</span>\n本文</p>\n')
   assert.deepEqual(env.rendererInlineTextDiagnostics, [
     issue('percent', 'line', 'opaque-multiline-token', [0, 4]),
@@ -151,7 +164,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
   // Collect every affected block, stop before the renderer and keep no
   // references to the original source, mutable token maps or a reused env.
   {
-    const md = create(lines, 'strict')
+    const md = createLate({ ...lines, commentLineIncludeNonBody: true }, 'strict')
     const source = code + '\n\n' + tag
     const expected = [codeIssue, issue('percent', 'line', 'opaque-multiline-token', [4, 6])]
     let previous
@@ -173,14 +186,14 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
       assert.throws(() => md[method](code, {}), CommentDeleteError)
     }
     assert.throws(() => md.render(code), CommentDeleteError)
-    const tokens = create(lines).parse(code, env)
+    const tokens = createLate(lines).parse(code, env)
     tokens.find((t) => t.type === 'inline').map[0] = 99
     assert.deepEqual(env.rendererInlineTextDiagnostics, [codeIssue])
-    const repeated = create(lines)
+    const repeated = createLate(lines)
     repeated.core.ruler.push('remove_map', (state) => {
       for (const token of state.tokens) if (token.type === 'inline') token.map = null
     })
-    repeated.render('&#9733;a\n&#9733;b\n`c\nd`\n\n' + code, env)
+    repeated.render('@★a\n@★b\n`c\nd`\n\n' + code, env)
     const noMap = issue('star', 'line', 'unreliable-line-boundary', null)
     assert.deepEqual(env.rendererInlineTextDiagnostics, [noMap, noMap])
   }
@@ -199,13 +212,13 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
     }
     const strict = create(options, 'strict')
     assert.throws(() => strict.renderInline(unsafe), CommentDeleteError)
-    // The decoded marker and the rejected opener can disappear together
-    // during final text conversion, leaving the private text in raw HTML.
+    // A literal entity cannot absorb a rejected opener. The real unsafe
+    // pair must still be reported even when its closer is in raw HTML.
     const entity = name === 'star' ? '&#9733;' : '&percnt;&percnt;'
     const raw = '<script>非公開' + marker + '</script>'
-    assert.equal(md.renderInline(entity + marker + raw, env), raw)
+    assert.equal(md.renderInline(entity + '注' + marker + raw, env), marker + '注' + marker + raw)
     assert.deepEqual(env.rendererInlineTextDiagnostics, [issue(name, 'inline', 'unsafe-inline-html', [0, 1])])
-    assert.throws(() => strict.renderInline(entity + marker + raw), CommentDeleteError)
+    assert.throws(() => strict.renderInline(entity + '注' + marker + raw), CommentDeleteError)
     assert.equal(strict.renderInline(marker + '<b>非公開</b>' + marker), '')
     assert.equal(create(options, 'strict', false).renderInline(unsafe), '本文&lt;/b&gt;')
     for (const src of ['\\' + unsafe, marker + '<b>unmatched', '`' + unsafe + '`', '<script>' + unsafe + '</script>']) {
@@ -230,7 +243,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
   for (const options of [{}, { starCommentDelete: true }, { starComment: true, starCommentLine: true },
     { ...percent, starComment: true, starCommentLine: true, percentCommentLine: true }]) {
     env.rendererInlineTextDiagnostics = [codeIssue]
-    create(options, 'strict').render(code, env)
+    create(options, 'strict').render(code.slice(1), env)
     assert.deepEqual(env.rendererInlineTextDiagnostics, [])
   }
   for (const mode of ['starCommentParagraph', 'starCommentLine']) {
@@ -239,7 +252,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
     assert.throws(() => md.render('★削除\n\n%%<b>非公開%%本文</b>'), CommentDeleteError)
   }
   {
-    const md = create({ ...star, ...percent, starCommentLine: true }, 'strict')
+    const md = createLate({ ...star, ...percent, starCommentLine: true }, 'strict')
     const rejected = '%%<b>非公開%%本文</b>'
     for (const text of [rejected, '![' + rejected + '](url)']) {
       assert.equal(md.render('前文\n★' + text + '\n本文', env), '<p>前文\n本文</p>\n')
@@ -250,10 +263,10 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
     assert.equal(md.render('★' + rejected + '\n%%<b>削除</b>%%'), '')
     assert.equal(md.render('★' + rejected + '\n本文%%削除%%'), '<p>本文</p>\n')
     assert.equal(md.render('★%%<b>始\n本文\n★終%%</b>'), '<p>本文</p>\n')
-    // With decoded line markers the pair has already been parsed. Only
+    // With late line markers the pair has already been parsed. Only
     // complete coverage of its interior can suppress a rejection.
-    assert.equal(md.render('前文\n&#9733;%%<b>非公開\n&#9733;続き%%本文</b>\n本文'), '<p>前文<b></b>\n本文</p>\n')
-    assert.throws(() => md.render('&#9733;%%<b>始\n非公開\n&#9733;終%%</b>'), CommentDeleteError)
+    assert.equal(md.render('前文\n@★%%<b>非公開\n@★続き%%本文</b>\n本文'), '<p>前文<b></b>\n本文</p>\n')
+    assert.throws(() => md.render('@★%%<b>始\n非公開\n@★終%%</b>'), CommentDeleteError)
     assert.equal(md.render('★%%<b>非公開\n続き%%本文</b>'), '<p>続き%%本文</b></p>\n')
     assert.throws(() => md.render('★' + rejected + '\n' + rejected, env), CommentDeleteError)
     assert.deepEqual(env.rendererInlineTextDiagnostics, [
@@ -261,7 +274,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
     ])
   }
   {
-    const md = create(lines)
+    const md = createLate(lines)
     md.core.ruler.push('ignore_first_line', (state) => {
       const math = new state.Token('math_block', 'math', 0)
       math.block = true
@@ -269,17 +282,17 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
       math.hidden = true
       state.tokens.push(math)
     })
-    md.render('&#9733;除外\n&#37;&#37;非公開\n`a\nb`', env)
+    md.render('@★除外\n@%%非公開\n`a\nb`', env)
     assert.deepEqual(env.rendererInlineTextDiagnostics, [
       issue('percent', 'line', 'unreliable-line-boundary', [0, 4]),
     ])
   }
 
-  // Early evidence is only a fallback. text_join can introduce a second
+  // Early evidence is only a fallback. A companion rule can introduce a second
   // marker, and a later plugin can remove one or both original markers.
   {
-    const md = create(lines)
-    for (const [src, marker] of [['★先頭\n&#37;&#37;次', '%%'], ['&#9733;先頭\n%%次', '★']]) {
+    const md = createLate(lines)
+    for (const [src, marker] of [['★先頭\n@%%次', '%%'], ['@★先頭\n%%次', '★']]) {
       const star = marker === '★'
       const kept = star ? '★先頭' : '%%次'
       assert.equal(md.render(src + '\n`a\nb`', env), '<p>' + kept + '\n<code>a b</code></p>\n')
@@ -292,7 +305,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
       children[0].content = '先頭'
       children[2].content = '%%追加'
     })
-    md.render('&#9733;削除済み\n次\n`a\nb`', env)
+    md.render('@★削除済み\n次\n`a\nb`', env)
     assert.deepEqual(env.rendererInlineTextDiagnostics, [
       issue('percent', 'line', 'unreliable-line-boundary', [0, 4]),
     ])
@@ -300,7 +313,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
 
   // Count physical source lines, even after code normalized a newline.
   for (const ignored of [1, 2]) {
-    const md = create(lines, 'strict')
+    const md = createLate(lines, 'strict')
     md.core.ruler.push('ignore_source_line', (state) => {
       const math = new state.Token('math_block', 'math', 0)
       math.block = math.hidden = true
@@ -308,7 +321,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
       state.tokens.push(math)
     })
     for (const br of ['\n', '  \n', '\\\n']) {
-      const src = '前`a\nb`' + br + '&#9733;3行目'
+      const src = '前`a\nb`' + br + '@★3行目'
       if (ignored === 1) {
         assert.throws(() => md.render(src, env), CommentDeleteError)
         assert.deepEqual(env.rendererInlineTextDiagnostics, [codeIssue])
@@ -353,17 +366,16 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
     assert.equal(md.render(publicText + '\n' + src, env), '<p><code>' + marker + '</code> ' + marker + '</p>\n')
     assert.deepEqual(env.rendererInlineTextDiagnostics, [])
 
-    const merged = create(lines, 'strict')
+    const merged = createLate(lines, 'strict')
     merged.core.ruler.after('inline', 'merge_lines', (state) => {
       const block = state.tokens.find((t) => t.type === 'inline')
       const text = new state.Token('text', '', 0)
       text.content = block.children.map((t) => t.content).join('')
       block.children = [text]
     })
-    const entity = name === 'star' ? '&#9733;' : '&#37;&#37;'
     assert.equal(merged.render('本文\n' + marker + '非公開', env), '<p>本文</p>\n')
     assert.deepEqual(env.rendererInlineTextDiagnostics, [])
-    assert.throws(() => merged.render('本文\n' + entity + '非公開', env), CommentDeleteError)
+    assert.throws(() => merged.render('本文\n@' + marker + '非公開', env), CommentDeleteError)
     assert.deepEqual(env.rendererInlineTextDiagnostics, [issue(name, 'line', 'unreliable-line-boundary', [0, 2])])
     assert.equal(merged.render('本文\n\\' + marker + '公開'), '<p>本文' + marker + '公開</p>\n')
   }
@@ -375,7 +387,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
       if (first) md.use(cjkBreaks, config)
       md.use(mdRendererInlineText, { ...lines, commentDeleteDiagnostics: policy })
       if (!first) md.use(cjkBreaks, config)
-      return md
+      return md.use(lateCommentMarkers)
     }
     for (const [spacing, space] of [['half', ' '], ['full', '　']]) {
       const md = withCjk(spacing, true)
@@ -406,7 +418,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
       const block = state.tokens.find((t) => t.type === 'inline')
       block.children[1] = new state.Token('softbreak', 'br', 0)
     })
-    assert.throws(() => replaced.render('前文！\n&#9733;非公開&amp;\n本文', env), CommentDeleteError)
+    assert.throws(() => replaced.render('前文！\n@★非公開&amp;\n本文', env), CommentDeleteError)
     assert.deepEqual(env.rendererInlineTextDiagnostics, [
       issue('star', 'line', 'unreliable-line-boundary', [0, 3]),
     ])
@@ -415,13 +427,11 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
     for (const [marker, name] of [
       ['&#9733;', 'star'], ['&#37;&#37;', 'percent'], ['%&#37;', 'percent'], ['&percnt;%', 'percent'],
     ]) {
-      const src = '前文\n' + marker + '非公開\n本文'
-      const expected = name === 'star' ? '★' : '%%'
-      assert.equal(preview.render(src, env), '<p>前文' + expected + '非公開本文</p>\n')
-      assert.deepEqual(env.rendererInlineTextDiagnostics, [
-        issue(name, 'line', 'unreliable-line-boundary', [0, 3]),
-      ])
-      assert.throws(() => strict.render(src), CommentDeleteError)
+      const src = '前文\n' + marker + '公開\n本文'
+      const expected = '<p>前文' + (name === 'star' ? '★' : '%%') + '公開本文</p>\n'
+      assert.equal(preview.render(src, env), expected)
+      assert.deepEqual(env.rendererInlineTextDiagnostics, [])
+      assert.equal(strict.render(src), expected)
     }
 
     // Keep genuine CJK boundaries and detect complete merges that
@@ -435,7 +445,7 @@ export const runCommentDeleteAssertions = ({ mdit, cjkBreaks, mdRendererInlineTe
       merged.content = block.children.map((t) => t.content).join('')
       block.children = [merged]
     })
-    assert.throws(() => md.render('本文\n&#37;&#37;非公開', env), CommentDeleteError)
+    assert.throws(() => md.render('本文\n@%%非公開', env), CommentDeleteError)
     assert.deepEqual(env.rendererInlineTextDiagnostics, [
       issue('percent', 'line', 'unreliable-line-boundary', [0, 2]),
     ])

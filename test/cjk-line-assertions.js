@@ -1,4 +1,5 @@
 import assert from 'assert'
+import { lateCommentMarkers } from './late-comment-markers.js'
 
 export const runCjkLineAssertions = ({ mdit, cjkBreaks, strongJa, mdRendererInlineText }) => {
   const star = { starComment: true, starCommentLine: true }
@@ -26,17 +27,23 @@ export const runCjkLineAssertions = ({ mdit, cjkBreaks, strongJa, mdRendererInli
       return md
     }
     const strict = { ...removeBoth, commentDeleteDiagnostics: 'strict' }
-    const remove = create(strict)
+    const remove = create(strict).use(lateCommentMarkers)
     const env = {}
     assert.strictEqual(remove.render('★非公開\n本文です。', env), '<p>本文です。</p>\n')
+    assert.strictEqual(remove.render('前★注★文！\n★行\n本%%注%%文', env), '<p>前文！　本文</p>\n')
+    assert.strictEqual(remove.render('前★未完\n後★注★', env), '<p>前★未完後</p>\n')
+    assert.strictEqual(remove.render('**「前」**★注★**「後」**', env),
+      '<p><strong>「前」</strong><strong>「後」</strong></p>\n')
     const source = '前文！\n★非公開 a@example.com\n%%追記&amp;\n本文'
-    assert.strictEqual(remove.renderInline(source, env), '前文！　本文')
+    const fragments = create({ ...strict, commentLineIncludeNonBody: true })
+    assert.strictEqual(fragments.renderInline(source, env), '前文！　本文')
     assert.deepStrictEqual(env.rendererInlineTextDiagnostics, [])
     // A decoded LF can become a new softbreak during CJK normalization.
-    assert.strictEqual(remove.renderInline('★秘密\nabc&#10;★公開'), 'abc\n★公開')
+    assert.strictEqual(fragments.renderInline('★秘密\nabc&#10;★公開'), 'abc\n★公開')
     assert.strictEqual(remove.render('★秘密`前\n後`\nabc&#10;★公開'), '<p>後`\nabc\n★公開</p>\n')
-    assert.throws(() => remove.render('&#9733;秘密`前\n後`abc&#10;&#9733;公開'), { code: 'ERR_COMMENT_DELETE_SKIPPED' })
-    assert.strictEqual(create(both).renderInline('前文！\n★**注記**\n本文'),
+    assert.strictEqual(remove.render('&#9733;公開`前\n後`abc&#10;&#9733;公開'), '<p>★公開<code>前 後</code>abc\n★公開</p>\n')
+    assert.throws(() => remove.render('@★秘密`前\n後`abc&#10;&#9733;公開'), { code: 'ERR_COMMENT_DELETE_SKIPPED' })
+    assert.strictEqual(create({ ...both, commentLineIncludeNonBody: true }).renderInline('前文！\n★**注記**\n本文'),
       '前文！　<span class="star-comment">★<strong>注記</strong></span>本文')
     const pairs = create({ starComment: true, percentComment: true })
     assert.strictEqual(pairs.renderInline('前文！\n★注★'), '前文！　<span class="star-comment">★注★</span>')
@@ -52,7 +59,7 @@ export const runCjkLineAssertions = ({ mdit, cjkBreaks, strongJa, mdRendererInli
     assert.deepStrictEqual(env.rendererInlineTextDiagnostics, [])
 
     // Copies after inline parsing cannot bring back a deleted line.
-    // Decoded markers still require a traceable boundary.
+    // Late markers still require a traceable boundary.
     const copy = (state) => {
       const clone = t => Object.assign(new state.Token(), t)
       state.tokens = state.tokens.map(clone)
@@ -67,8 +74,9 @@ export const runCjkLineAssertions = ({ mdit, cjkBreaks, strongJa, mdRendererInli
     assert.strictEqual(preview.render(cloned, env), '<p>前文！　本文</p>\n')
     assert.deepStrictEqual(env.rendererInlineTextDiagnostics, [])
     assert.strictEqual(remove.render(cloned), '<p>前文！　本文</p>\n')
-    const decoded = '前文！\n&#9733;非公開\n本文'
-    assert.throws(() => remove.render(decoded), { code: 'ERR_COMMENT_DELETE_SKIPPED' })
+    const decoded = '前文！\n&#9733;公開\n本文'
+    assert.strictEqual(remove.render(decoded), create({}).render(decoded))
+    assert.throws(() => remove.render('前文！\n@★非公開\n本文'), { code: 'ERR_COMMENT_DELETE_SKIPPED' })
   }
 
   for (const cjkFirst of [true, false]) {
@@ -240,7 +248,7 @@ export const runCjkLineAssertions = ({ mdit, cjkBreaks, strongJa, mdRendererInli
       '<p><span class="star-comment">★注記です。</span>通常です。（<span class="f-ref">図A.1</span>） '
         + '<ruby>漢字<rp>《</rp><rt>かんじ</rt><rp>》</rp></ruby> <span class="f-ref">図2</span></p>\n',
     )
-    assert.strictEqual(remove.renderInline('★備考\n本文\n続き'), '本文続き')
+    assert.strictEqual(remove.renderInline('★備考\n本文\n続き'), '★備考本文続き')
     assert.strictEqual(remove.render('★備考\n本文  \n続き'), '<p>本文<br>\n続き</p>\n')
     assert.strictEqual(remove.render('★備考\n\\★公開\n本文'), '<p>★公開本文</p>\n')
     assert.strictEqual(
