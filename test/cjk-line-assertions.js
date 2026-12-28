@@ -52,6 +52,22 @@ export const runCjkLineAssertions = ({ mdit, cjkBreaks, strongJa, mdRendererInli
     pairs.enable('cjk_breaks')
     assert.strictEqual(pairs.renderInline('前文！%%注%%\n次'), '前文！<span class="percent-comment">%%注%%</span>次')
 
+    // Use the actual inline input for CJK spacing and line boundaries.
+    // The original document has neither marker.
+    const expanded = create(both)
+    for (const parser of [pairs, expanded]) {
+      parser.core.ruler.before('inline', 'expand_shorthand', state => {
+        state.tokens[1].content = '前文！\n' + state.env.note
+      })
+    }
+    for (const [marker, name] of [['★', 'star'], ['%%', 'percent']]) {
+      const note = marker + '注' + marker
+      const start = '<p>前文！　<span class="' + name + '-comment">'
+      assert.strictEqual(pairs.render('前文！\n原稿', { note }), start + note + '</span></p>\n')
+      assert.strictEqual(expanded.render('前文！\n原稿', { note: note + '追記' }),
+        start + note + '追記</span></p>\n')
+    }
+
     // Never use an inserted non-space separator to authorize deletion.
     const custom = create(strict, '%%')
     assert.strictEqual(custom.renderInline('文中★公開！\n☆本文'), '文中★公開！%%☆本文')

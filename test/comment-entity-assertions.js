@@ -45,6 +45,22 @@ export const runCommentEntityAssertions = ({ mdit, mdRendererInlineText }) => {
       const multiline = '&#9733;公開★末\n`a\nb`'
       assert.equal(md.render(multiline, env), plain.render(multiline))
       assert.deepEqual(env.rendererInlineTextDiagnostics, [])
+
+      // A shorthand can supply references and escapes without changing
+      // state.src. Their origin must survive the host's text_join.
+      for (const parser of [decorate, md]) {
+        parser.core.ruler.before('inline', 'expand_shorthand', state => {
+          state.tokens[1].content = state.env.expanded
+        })
+        parser.core.ruler.after('inline', 'restore_shorthand', state => {
+          state.tokens[1].content = state.src
+        })
+        for (const expanded of ['&#9733;公開&#9733;', '%&#37;公開%%', '%\\%公開%%']) {
+          const env = { expanded }
+          assert.equal(parser.render('原稿', env), plain.render(expanded))
+          assert.deepEqual(env.rendererInlineTextDiagnostics, [])
+        }
+      }
     }
   }
 

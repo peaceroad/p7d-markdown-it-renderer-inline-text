@@ -863,8 +863,7 @@ const installCommentAltText = (renderer) => {
 // pair as one visible element, with its delimiter for silent source probes.
 // Direct inline.parse calls and image descriptions stay html_inline.
 const exposeInlineComments = (state) => {
-  if (!getCoreOrder(state.md.core.ruler).exposePairs || !state.src || !state.src.includes('\n')
-    || (!state.src.includes(STAR_CHAR) && !state.src.includes(PERCENT_MARKER))) return
+  if (!getCoreOrder(state.md.core.ruler).exposePairs) return
   for (const block of state.tokens) {
     if (!block || block.type !== 'inline' || !block.children
       || typeof block.content !== 'string' || !block.content.includes('\n')) continue
@@ -1058,9 +1057,9 @@ const ensureCommentSourceCore = (md, runtime) => {
   const starPairs = runtime.starLineEnabled && runtime.starInlineEnabled
   const percentPairs = runtime.percentLineEnabled && runtime.percentInlineEnabled
   const paragraphPairs = starParagraph || percentParagraph
-  if (!deleteLines && !bodyOnly && !starPairs && !percentPairs && !paragraphPairs) return
-  const checkStar = deleteStar || starPairs || starParagraph
-  const checkPercent = deletePercent || percentPairs || percentParagraph
+  const checkStar = deleteStar || starPairs
+  const checkPercent = deletePercent || percentPairs
+  if (!bodyOnly && !checkStar && !checkPercent && !paragraphPairs) return
   const starSpan = !runtime.starDeleteEnabled && !runtime.starParagraphClassEnabled
   const percentSpan = !runtime.percentDeleteEnabled && !runtime.percentParagraphClassEnabled
   const name = deleteLines ? 'comment_line_delete' : lineMode ? 'comment_line_scope' : 'comment_paragraph_scope'
@@ -1069,6 +1068,7 @@ const ensureCommentSourceCore = (md, runtime) => {
     if (!checkLines && !paragraphPairs) return
     const tokens = state.tokens
     let ignored
+    let escapeEnabled
     let tableDepth = 0
     for (let i = 0; i < tokens.length; i++) {
       const block = tokens[i]
@@ -1076,23 +1076,20 @@ const ensureCommentSourceCore = (md, runtime) => {
       if (bodyOnly && block.tag === 'table') tableDepth += block.nesting
       if (block.type !== 'inline' || !block.content) continue
       const source = block.content
-      const hasStar = checkStar && source.includes(STAR_CHAR)
-      const hasPercent = checkPercent && source.includes(PERCENT_MARKER)
-      // Reserve paragraph starts on the output array passed to inline.parse
-      // before filtering lines. Entity-only input needs no literal preparse.
-      if (block.children && ((starParagraph && hasStar) || (percentParagraph && hasPercent))) {
-        const paragraph = tokens[i - 1]?.type === 'paragraph_open'
+      const paragraph = tokens[i - 1]?.type === 'paragraph_open'
+      // Only the prefix can own the paragraph. Check it before filtering
+      // any lines, without searching the rest of the block for the marker.
+      if (paragraphPairs && block.children) {
         const marker = sourceCommentMarker(source, 0)
         if ((marker === STAR_CHAR && starParagraph && (paragraph || starSpan))
           || (marker === PERCENT_MARKER && percentParagraph && (paragraph || percentSpan))) {
           block.children[COMMENT_OWNER] = marker
         }
       }
-      if (!checkLines || tableDepth) continue
+      if (!checkLines || tableDepth || (bodyOnly && !paragraph)) continue
       let line = 0
       let startAt = 0
       if (bodyOnly) {
-        if (tokens[i - 1]?.type !== 'paragraph_open') continue
         if (startsOnItemMarker(tokens, i - 1)) {
           startAt = source.indexOf('\n') + 1
           if (!startAt) continue
@@ -1100,6 +1097,8 @@ const ensureCommentSourceCore = (md, runtime) => {
         }
         block[COMMENT_BODY_START] = line
       }
+      const hasStar = checkStar && source.includes(STAR_CHAR)
+      const hasPercent = checkPercent && source.includes(PERCENT_MARKER)
       if (block.children && ((starPairs && hasStar) || (percentPairs && hasPercent))) {
         block.children[COMMENT_BODY_START] = line
       }
@@ -1138,9 +1137,9 @@ const ensureCommentSourceCore = (md, runtime) => {
         // Drop the final separator and its hard break. Check before
         // trimming spaces: a backslash followed by a space is literal.
         let end = kept.length - 1
-        if ((countBackslashesBefore(kept, end) & 1)
-          && md.inline.ruler.__rules__.some(rule => rule.name === 'escape' && rule.enabled)) {
-          end--
+        if (countBackslashesBefore(kept, end) & 1) {
+          escapeEnabled ??= md.inline.ruler.__rules__.some(rule => rule.name === 'escape' && rule.enabled)
+          if (escapeEnabled) end--
         } else {
           while (end && (kept[end - 1] === ' ' || kept[end - 1] === '\t')) end--
         }
@@ -1438,16 +1437,14 @@ const ensureCommentLineCores = (md, runtime) => {
   // Its normal text separators would merge with the source in text_join.
   if (md.renderer?.rules) md.renderer.rules.footnote_space ??= () => ' '
   const ruler = md.core.ruler
+  const hasMarker = text => (markStar && text.includes(STAR_CHAR)) || (markPercent && text.includes(PERCENT_MARKER))
+  const hasMarkerText = token => token?.type === 'text' && typeof token.content === 'string' && hasMarker(token.content)
   const prepareCommentLines = (state) => {
     // Both rule names share this pass. Null means it ran without finding
     // any softbreaks to track, while undefined means it has yet to run.
     if (state[COMMENT_LINE_SOFTBREAKS] !== undefined) return
     state[COMMENT_LINE_SOFTBREAKS] = null
-    if (!state.tokens || !state.tokens.length || !state.src || !state.src.includes('\n')) return
-    const scanStar = markStar && state.src.indexOf(STAR_CHAR) !== -1
-    const scanPercent = markPercent && state.src.indexOf(PERCENT_MARKER) !== -1
-    if (!scanStar && !scanPercent) return
-
+    if (!state.tokens?.length || (bodyOnly && state.inlineMode)) return
     const { protectJoin, trackAttrs } = getCoreOrder(ruler)
     const collectAttrs = trackAttrs && !state.inlineMode
     let softbreaks = null
@@ -1458,20 +1455,9 @@ const ensureCommentLineCores = (md, runtime) => {
       const content = token.content
       if (typeof content !== 'string' || content.indexOf('\n') === -1) continue
       const children = token.children
-      let candidate = (scanStar && content.indexOf(STAR_CHAR) !== -1)
-        || (scanPercent && content.indexOf(PERCENT_MARKER) !== -1)
-      if (!candidate) {
-        for (let j = 0; j < children.length; j++) {
-          const child = children[j]
-          if (!child || child.type !== 'text' || typeof child.content !== 'string') continue
-          if ((scanStar && child.content.indexOf(STAR_CHAR) !== -1)
-            || (scanPercent && child.content.indexOf(PERCENT_MARKER) !== -1)) {
-            candidate = true
-            break
-          }
-        }
-      }
-      if (!candidate) continue
+      // Earlier rules may have changed inline.content or emitted markers
+      // in the children without changing the original document source.
+      if (!hasMarker(content) && !children.some(hasMarkerText)) continue
       if (!softbreaks) softbreaks = new WeakMap()
       // The break survives linkify and text_join, but its successor can
       // be replaced when a link splits text or a character reference joins it.
@@ -2174,16 +2160,16 @@ function rendererInlineText (md, option = {}) {
       }
     })
     md.core.ruler.before('text_join', 'comment_entities', (state) => {
-      if ((!state.src?.includes('&') && !state.src?.includes('\\')) || !getCoreOrder(state.md.core.ruler).joinText) return
       const html = state.md.options.html
       const star = starLineEnabled || starParagraphEnabled || (html && runtime.starInlineEnabled)
       const percent = percentLineEnabled || percentParagraphEnabled || (html && runtime.percentInlineEnabled)
-      if (!star && !percent) return
+      if ((!star && !percent) || !getCoreOrder(state.md.core.ruler).joinText) return
+      // Only the live tokens show which characters came from the parser.
       for (const block of state.tokens) {
-        if (block.type !== 'inline' || !block.children) continue
-        if (block.children.length === 1 && block.children[0]?.type === 'text') continue
-        if (block.content?.includes('&') || block.content?.includes('\\')) {
-          rememberLiteralMarkers(block.children, true, star, percent)
+        if (block.type !== 'inline') continue
+        const children = block.children
+        if (children && (children.length > 1 || children[0]?.type === 'text_special')) {
+          rememberLiteralMarkers(children, true, star, percent)
         }
       }
     })

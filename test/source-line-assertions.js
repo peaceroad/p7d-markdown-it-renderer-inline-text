@@ -68,10 +68,11 @@ export const runSourceLineAssertions = ({ mdit, mdRendererInlineText }) => {
       assert.equal(paragraphs.render(note + '\n' + other + '公開\n本文'), '<p>' + other + '公開\n本文</p>\n')
     }
     const plain = mdit({ html })
+    const tails = '本文\\\n★注\n\n次\\\n%%注'
     md.disable('escape')
-    assert.equal(md.render('本文\\\n★注'), '<p>本文\\</p>\n')
+    assert.equal(md.render(tails), '<p>本文\\</p>\n<p>次\\</p>\n')
     md.enable('escape')
-    assert.equal(md.render('本文\\\n%%注'), '<p>本文</p>\n')
+    assert.equal(md.render(tails), '<p>本文</p>\n<p>次</p>\n')
     const blocks = ['~~~\n★公開\n%%公開\n~~~', '    ★公開\n    %%公開']
     if (html) blocks.push('<script>\n★公開\n%%公開\n</script>')
     for (const src of blocks) assert.equal(md.render(src), plain.render(src))
